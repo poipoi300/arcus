@@ -34,6 +34,7 @@ func (a *app) execSystem(args []string) error {
 	configDir := fs.String("config", "", "the user's arcus config directory")
 	cacheDir := fs.String("cache", "", "the user's arcus cache directory (own builds)")
 	stateDir := fs.String("state", "", "the user's arcus state directory (the AUR packages it takes over)")
+	local := fs.String("local", "", "own builds in this install batch")
 	rebuild := fs.String("rebuild", "", "comma-separated own builds to rebuild")
 	force := fs.Bool("f", false, "move edited files aside")
 	doctor := fs.Bool("doctor", false, "repair the system half")
@@ -131,7 +132,11 @@ func (a *app) execSystem(args []string) error {
 	if !s.Root() {
 		return fmt.Errorf("exec-system: %d is not a root stage", *stage)
 	}
-	sit, steps, err := a.systemPlan(in, h)
+	var batch [][]string
+	if *local != "" {
+		batch = append(batch, strings.Split(*local, ","))
+	}
+	sit, steps, err := a.systemPlan(in, h, batch...)
 	if err != nil {
 		return err
 	}
