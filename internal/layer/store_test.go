@@ -1247,29 +1247,105 @@ func TestOldStoreLedgersTearDownByTheirRecordedPaths(t *testing.T) {
 }
 
 // The user replaced a directory the deployment was in with a file. The
-// backup in the store can't come back there; it stays, with a warning, and
-// doctor lists it, while teardown converges as it does for a sidecar that
-// went with the directory.
-func TestBackupBlockedByAFileStaysInTheStore(t *testing.T) {
+// backup in the store can't come back there, so teardown refuses, -f or
+// not, before changing anything, and keeps the ledger entry that records
+// the backup. Once the user moves the file, turning off restores it.
+func TestBackupBlockedByAFileRefusesTeardown(t *testing.T) {
 	eachHalf(t, func(t *testing.T, sb *sandbox) {
 		sb.hostFile("foo/rc", "original")
 		sb.moduleFile("p", "foo/rc", "from p")
 		must(t, sb.activate("p"))
 		must(t, os.RemoveAll(filepath.Join(sb.host, "foo")))
-		sb.hostFile("foo", "now a file")
+		foo := sb.hostFile("foo", "now a file")
+		blocked := sb.snapshot()
 
-		sb.warns = nil
-		must(t, sb.deactivate("p", false))
-		sb.assertNoLedgers()
-		backup := filepath.Join(sb.s.StateDir, "backups", "orig", "etc", "foo", "rc")
+		for _, force := range []bool{false, true} {
+			err := sb.deactivate("p", force)
+			if err == nil || !strings.Contains(err.Error(), foo+" is no longer a directory") || !strings.Contains(err.Error(), "nothing was changed") {
+				t.Fatalf("deactivate(force=%v) = %v", force, err)
+			}
+		}
+		assertSame(t, blocked, sb.snapshot())
+		sb.wantEntries("p", 1)
 		if got := sb.stored("backups/orig/etc/foo/rc"); got != "original" {
 			t.Errorf("backup = %q", got)
 		}
-		if len(sb.warns) != 1 || !strings.Contains(sb.warns[0], backup) {
-			t.Errorf("warnings = %v, want one naming %s", sb.warns, backup)
-		}
-		if dangling, err := sb.s.DanglingBackups(); err != nil || !slices.Equal(dangling, []string{backup}) {
+		if dangling, err := sb.s.DanglingBackups(); err != nil || len(dangling) != 0 {
 			t.Errorf("dangling = %v (%v)", dangling, err)
+		}
+
+		must(t, os.Rename(foo, filepath.Join(sb.root, "moved")))
+		must(t, sb.deactivate("p", false))
+		sb.assertNoLedgers()
+		if got := sb.read("foo/rc"); got != "original" {
+			t.Errorf("foo/rc = %q, want the original restored", got)
+		}
+	})
+}
+
+// A backup a ledger records stays reserved as a file while it is missing
+// from disk: no later backup goes below it, where turning the first layer
+// off would restore a directory holding the later backup.
+func TestMissingRecordedBackupIsNotTakenAsADirectory(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		stray := filepath.Join(sb.s.StateDir, "backups", "orig", "etc", "foo")
+		must(t, os.MkdirAll(filepath.Dir(stray), 0o700))
+		must(t, os.WriteFile(stray, []byte("stray"), 0o600))
+		sb.hostFile("foo", "A original")
+		sb.moduleFile("a", "foo", "from a")
+		must(t, sb.activate("a"))
+		la, err := sb.s.LoadLedger("a")
+		must(t, err)
+		recorded := la.Entries[0].Backup
+		if recorded != stray+".1" {
+			t.Fatalf("a's backup = %s, want %s.1", recorded, stray)
+		}
+		must(t, os.Remove(recorded))
+
+		sb.hostFile("foo.1/rc", "B original")
+		sb.moduleFile("b", "foo.1/rc", "from b")
+		must(t, sb.activate("b"))
+		lb, err := sb.s.LoadLedger("b")
+		must(t, err)
+		if isWithin(lb.Entries[0].Backup, recorded) {
+			t.Fatalf("b's backup %s lies below a's recorded backup %s", lb.Entries[0].Backup, recorded)
+		}
+
+		must(t, sb.deactivate("a", false))
+		must(t, sb.deactivate("b", false))
+		if got := sb.read("foo.1/rc"); got != "B original" {
+			t.Errorf("foo.1/rc = %q", got)
+		}
+		if info, err := os.Lstat(filepath.Join(sb.host, "foo")); err == nil && info.IsDir() {
+			t.Error("a's host path became a directory")
+		}
+	})
+}
+
+// A directory where a ledger records a backup is not one arcus made, and
+// teardown refuses to move it, with whatever it holds, to the host.
+func TestDirectoryAtABackupPathIsNotRestored(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.hostFile("foo", "original")
+		sb.moduleFile("p", "foo", "from p")
+		must(t, sb.activate("p"))
+		backup := filepath.Join(sb.s.StateDir, "backups", "orig", "etc", "foo")
+		must(t, os.Remove(backup))
+		must(t, os.MkdirAll(backup, 0o700))
+		must(t, os.WriteFile(filepath.Join(backup, "rc"), []byte("someone's"), 0o600))
+		deployed := sb.snapshot()
+
+		err := sb.deactivate("p", false)
+		if err == nil || !strings.Contains(err.Error(), "is a directory") || !strings.Contains(err.Error(), "nothing was changed") {
+			t.Fatalf("deactivate = %v", err)
+		}
+		assertSame(t, deployed, sb.snapshot())
+		sb.wantEntries("p", 1)
+		if err := sb.s.Rollback("p"); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("rollback = %v", err)
+		}
+		if got := sb.stored("backups/orig/etc/foo/rc"); got != "someone's" {
+			t.Errorf("rc = %q", got)
 		}
 	})
 }

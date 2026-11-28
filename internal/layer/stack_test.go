@@ -2013,6 +2013,10 @@ func TestTeardownConvergesOnENOTDIR(t *testing.T) {
 		sb.hostFile("foo/rc", "original")
 		sb.moduleFile("p", "foo/rc", "from p")
 		must(t, sb.activate("p"))
+		// A sidecar backup goes with the directory; one in the store
+		// survives it and refuses teardown instead
+		// (TestBackupBlockedByAFileRefusesTeardown).
+		sb.legacy("p", "orig")
 		must(t, os.RemoveAll(filepath.Join(sb.host, "foo")))
 		sb.hostFile("foo", "now a file")
 

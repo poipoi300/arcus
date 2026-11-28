@@ -652,7 +652,19 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 	}
 
 	// Pass 2: assign backup names avoiding planned hosts/ancestors, backups
-	// already referenced by ledgers on disk, and backups chosen earlier in this pass.
+	// already referenced by ledgers on disk, and backups chosen earlier in this
+	// pass. Each of those backups is reserved as a file, which no later
+	// backup may need as a directory, and its directories as directories,
+	// which no later backup may take as its name: a backup missing from disk
+	// would otherwise come back as a directory holding another's.
+	backupFiles := map[string]bool{}
+	reserveBackup := func(backup string) {
+		backupFiles[backup] = true
+		reserved[backup] = true
+		for dir := filepath.Dir(backup); !reserved[dir] && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			reserved[dir] = true
+		}
+	}
 	needAnyBackup := slices.ContainsFunc(candidates, func(c candidate) bool { return c.needBackup })
 	if needAnyBackup {
 		names, err := s.ListLedgers()
@@ -672,18 +684,16 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 			}
 			for _, e := range l.Entries {
 				if e.Backup != "" {
-					reserved[e.Backup] = true
+					reserveBackup(e.Backup)
 				}
 			}
 		}
 	}
 
 	// A backup goes to the store unless storeOr keeps it beside the host,
-	// a backup chosen earlier in this pass is a file where it needs a
-	// directory, or the store is on another filesystem and a copy would
-	// strip the file or can't read it. reserved also holds the directories
-	// of the backups chosen so far, so a later one never takes their name.
-	backupFiles := map[string]bool{}
+	// a reserved backup is a file where it needs a directory, or the store
+	// is on another filesystem and a copy would strip the file or can't
+	// read it.
 	plan := make([]Entry, len(candidates))
 	for i, c := range candidates {
 		e := c.entry
@@ -708,11 +718,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 				return nil, err
 			}
 			e.Backup = backup
-			backupFiles[backup] = true
-			reserved[backup] = true
-			for dir := filepath.Dir(backup); !reserved[dir] && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-				reserved[dir] = true
-			}
+			reserveBackup(backup)
 		}
 		plan[i] = e
 	}
@@ -987,16 +993,35 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 }
 
 // restoreProblem returns why the backup step st restores to e's host can't
-// be restored there, or nil if it can or nothing is restored: across
-// filesystems the restore copies, and some files can't be copied. It is
-// checked before teardown removes or moves aside anything at the host. A
-// symlinked parent is refused before, by symlinkProblem.
+// be restored there, or nil if it can or nothing is restored. It is checked
+// before teardown removes or moves aside anything at the host, so the
+// backup and the ledger entry that records it stay together until the
+// restore can happen:
+//   - a backup is always a file; a directory there is not one, and moving
+//     it would carry whatever is in it to the host;
+//   - the user replaced a directory on the way to the host with a file;
+//     once they move it, a retry restores the backup;
+//   - across filesystems the restore copies, and some files can't be copied.
+//
+// A symlinked parent is refused before, by symlinkProblem.
 func (s *Stacker) restoreProblem(e Entry, st step) error {
 	if st.finished || st.duplicate || st.next != nil || e.Backup == "" {
 		return nil
 	}
-	if ok, err := statExists(e.Backup); err != nil || !ok {
+	info, err := os.Lstat(e.Backup)
+	if isAbsent(err) {
+		return nil
+	}
+	if err != nil {
 		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("cannot restore %q to %q: it is a directory, and arcus only ever backs up files", e.Backup, e.Host)
+	}
+	if file, err := s.fileAsParent(e.Host); err != nil {
+		return err
+	} else if file != "" {
+		return fmt.Errorf("cannot restore %q to %q: %s is no longer a directory; move it away, then try again", e.Backup, e.Host, file)
 	}
 	if err := movable(e.Backup, filepath.Dir(e.Backup), existingDir(filepath.Dir(e.Host))); err != nil {
 		return fmt.Errorf("cannot restore %q to %q: %w", e.Backup, e.Host, err)
@@ -1073,15 +1098,6 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 			if hostExists {
 				return fmt.Errorf("cannot restore %q: %q is occupied", e.Backup, e.Host)
 			}
-			// The user replaced a directory on the way with a file. A backup
-			// beside the host went with the directory; one in the store
-			// stays there, and doctor lists it as no ledger's.
-			if file, err := s.fileAsParent(e.Host); err != nil {
-				return err
-			} else if file != "" {
-				s.Warn("%s is no longer a directory, so %s can't be restored to %s; it is kept, and 'arcus doctor' lists it", file, e.Backup, e.Host)
-				return nil
-			}
 			// The directory may be gone, removed by the user along with our
 			// deployment; without it the restore fails and stops the whole
 			// removal.
@@ -1098,7 +1114,9 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 }
 
 // fileAsParent returns the first existing path between Target and host that
-// is not a directory, or "". symlinkProblem has refused symlinks before.
+// is not a directory, or "". symlinkProblem has refused symlinks before. A
+// backup beside the host went with the directory such a file replaced; one
+// in the store can't come back until the file moves.
 func (s *Stacker) fileAsParent(host string) (string, error) {
 	var dirs []string
 	for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
