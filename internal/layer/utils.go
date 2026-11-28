@@ -322,13 +322,13 @@ func syncRenamed(from, to string, err error) error {
 }
 
 // renameNoReplace renames from to to in one step that fails with EEXIST if
-// anything is at to (RENAME_NOREPLACE). A filesystem without that flag
-// (EINVAL) gets the same guarantee from link(2), which never replaces, and
-// unlink; a directory there is renamed, which can replace no more than an
-// empty directory.
+// anything is at to (RENAME_NOREPLACE). A filesystem or kernel without that
+// flag (EINVAL, ENOSYS) gets the same guarantee from link(2), which never
+// replaces, and unlink; a directory there is renamed, which can replace no
+// more than an empty directory.
 func renameNoReplace(from, to string) error {
 	err := unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
-	if errors.Is(err, unix.EINVAL) {
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
 		if info, lerr := os.Lstat(from); lerr == nil && info.IsDir() {
 			err = unix.Rename(from, to)
 		} else if err = unix.Link(from, to); err == nil {
@@ -689,7 +689,8 @@ func copyLink(from, tmp string, info os.FileInfo) error {
 // copyFile copies the regular file from to tmp and returns the state of
 // from it copied, refusing one written to while it was read.
 func copyFile(from, tmp string) (os.FileInfo, error) {
-	src, err := os.OpenFile(from, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	// O_NONBLOCK: a FIFO swapped in since the type check must not hang the open.
+	src, err := os.OpenFile(from, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

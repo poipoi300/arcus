@@ -1602,6 +1602,25 @@ func TestAuditOfAnInterruptedCopyWithAnUnreadableStore(t *testing.T) {
 	}
 }
 
+// Retagging comes before relinking, so a lower layer's link is relinked at
+// its backup's new name. CheckRename makes sure the temp name beside it
+// fits NAME_MAX there too, where the new tag is longer than the old.
+func TestRenameChecksTheRelinkAtTheNewBackupName(t *testing.T) {
+	sb := newSandbox(t, halves[0])
+	// 240 bytes: ".a.arcus-tmp" fits (252), ".abcdefg.arcus-tmp" doesn't (258).
+	longName := strings.Repeat("x", 240)
+	sb.moduleFile("a", longName, "from a")
+	sb.moduleFile("top", longName, "from top")
+	must(t, sb.activate("a"))
+	must(t, sb.activate("top"))
+	sb.legacy("top", "a")
+
+	err := sb.s.CheckRename("a", "abcdefg", sb.stack)
+	if err == nil || !errors.Is(err, syscall.ENAMETOOLONG) && !strings.Contains(err.Error(), "file name too long") {
+		t.Fatalf("CheckRename = %v, want the overlong temp name refused", err)
+	}
+}
+
 // The system half's store is root-only, and the user previews that half
 // without sudo. The preview still plans the backup into the store (root
 // picks the free name when it runs) instead of failing on the store's

@@ -1543,6 +1543,11 @@ func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) err
 					lookupErrs = append(lookupErrs, werr.Error())
 				}
 			}
+			// A lower layer's link is relinked at fresh, through a temp
+			// name beside it, which must fit NAME_MAX too.
+			if _, terr := uniquePath(fresh+".arcus-tmp", nil); terr != nil {
+				lookupErrs = append(lookupErrs, terr.Error())
+			}
 			if merr := movable(e.Backup, filepath.Dir(e.Backup), existingDir(filepath.Dir(fresh))); merr != nil {
 				lookupErrs = append(lookupErrs, fmt.Sprintf("cannot move %s to %s: %v", e.Backup, fresh, merr))
 			}
