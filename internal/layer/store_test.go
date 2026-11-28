@@ -1415,6 +1415,118 @@ func TestNothingIsDoneThroughASymlinkedStoreDirectory(t *testing.T) {
 	})
 }
 
+// A rename retags another layer's backups one at a time, and each keeps its
+// old name until a ledger records the new one. A failed ledger write, on
+// the first or a later backup, leaves every ledger naming a backup that
+// exists: the layers still turn off and restore everything.
+func TestFailedRetagKeepsEveryRecordedBackup(t *testing.T) {
+	for failAt := 1; failAt <= 2; failAt++ {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.hostFile("f1", "F1")
+			sb.hostFile("sub/f2", "F2")
+			for _, m := range []string{"a", "b"} {
+				sb.moduleFile(m, "f1", m+"1")
+				sb.moduleFile(m, "sub/f2", m+"2")
+				must(t, sb.activate(m))
+			}
+			before := sb.snapshot()
+			saves := 0
+			sb.s.saveHook = func(module string) error {
+				if module == "b" {
+					if saves++; saves == failAt {
+						return errors.New("injected ledger write failure")
+					}
+				}
+				return nil
+			}
+			oldDir := sb.s.Dirs["a"]
+			if err := sb.s.Rename("a", "c", oldDir, filepath.Join(sb.profDir, "c"), sb.stack); err == nil || !strings.Contains(err.Error(), "injected") {
+				t.Fatalf("failAt=%d: rename = %v", failAt, err)
+			}
+			sb.s.saveHook = nil
+
+			lb, err := sb.s.LoadLedger("b")
+			must(t, err)
+			for _, e := range lb.Entries {
+				if !exists(e.Backup) {
+					t.Errorf("failAt=%d: b records %s, which is gone", failAt, e.Backup)
+				}
+			}
+			assertSame(t, before, sb.snapshot())
+			must(t, sb.deactivate("b", false))
+			must(t, sb.deactivate("a", false))
+			if sb.read("f1") != "F1" || sb.read("sub/f2") != "F2" {
+				t.Errorf("failAt=%d: f1 = %q, sub/f2 = %q", failAt, sb.read("f1"), sb.read("sub/f2"))
+			}
+			sb.assertNoLedgers()
+		})
+	}
+}
+
+// CheckRename makes sure each retagged backup can reach its new name: in the
+// store, or beside the host when a file in the state directory blocks the
+// store. A directory there that can't be written, or a symlinked host
+// directory on the way to the sidecar, is refused before anything changes.
+func TestRenameChecksEveryRetagDestination(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed as root")
+	}
+	setup := func(t *testing.T, sb *sandbox) {
+		sb.hostFile("f1", "F1")
+		sb.hostFile("sub/f2", "F2")
+		for _, m := range []string{"a", "b"} {
+			sb.moduleFile(m, "f1", m+"1")
+			sb.moduleFile(m, "sub/f2", m+"2")
+			must(t, sb.activate(m))
+		}
+	}
+	blockStore := func(t *testing.T, sb *sandbox) {
+		must(t, os.WriteFile(filepath.Join(sb.s.StateDir, "backups", "c"), []byte("in the way"), 0o600))
+	}
+	cases := []struct {
+		name    string
+		prepare func(t *testing.T, sb *sandbox)
+		want    string
+	}{
+		{"store directory not writable", func(t *testing.T, sb *sandbox) {
+			sub := filepath.Join(sb.s.StateDir, "backups", "c", "etc", "sub")
+			must(t, os.MkdirAll(sub, 0o700))
+			must(t, os.Chmod(sub, 0o500))
+			t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
+		}, "insufficient privilege"},
+		{"sidecar directory not writable", func(t *testing.T, sb *sandbox) {
+			blockStore(t, sb)
+			sub := filepath.Join(sb.host, "sub")
+			must(t, os.Chmod(sub, 0o500))
+			t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+		}, "insufficient privilege"},
+		{"sidecar below a symlinked host directory", func(t *testing.T, sb *sandbox) {
+			blockStore(t, sb)
+			sb.moveAndLink("sub", filepath.Join(sb.root, "outside"))
+		}, "is a symlink"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// The system half: its copies need no relinking, so only the
+			// retag destination can refuse.
+			sb := newSandbox(t, halves[1])
+			setup(t, sb)
+			c.prepare(t, sb)
+			before := sb.snapDir(sb.root)
+
+			err := sb.s.CheckRename("a", "c", sb.stack)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("CheckRename = %v, want %q", err, c.want)
+			}
+			oldDir := sb.s.Dirs["a"]
+			if err := sb.s.Rename("a", "c", oldDir, filepath.Join(sb.profDir, "c"), sb.stack); err == nil {
+				t.Fatal("Rename went ahead")
+			}
+			assertSame(t, before, sb.snapDir(sb.root))
+		})
+	}
+}
+
 // The system half's store is root-only, and the user previews that half
 // without sudo. The preview still plans the backup into the store (root
 // picks the free name when it runs) instead of failing on the store's

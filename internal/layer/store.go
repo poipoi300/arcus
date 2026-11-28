@@ -1,6 +1,7 @@
 package layer
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -70,6 +71,30 @@ func (s *Stacker) moveIn(from, to string, journal func(copying bool) error) erro
 		return err
 	}
 	return moveDurable(from, to, journal)
+}
+
+// linkIn gives the backup from a second name, to, in the store or beside a
+// host where the store can't take it, creating to's directories, and leaves
+// from in place for the caller to remove once a ledger records to. A hard
+// link keeps the file itself. Across filesystems, or where the kernel
+// refuses to link a file this process doesn't own (fs.protected_hardlinks),
+// it is copied, which CheckRename has made sure is possible.
+func (s *Stacker) linkIn(from, to string) error {
+	if err := s.mkdirAllDurable(filepath.Dir(to), 0o700); err != nil {
+		return err
+	}
+	err := error(syscall.EXDEV)
+	if !forceExdev || filepath.Dir(from) == filepath.Dir(to) {
+		err = os.Link(from, to)
+	}
+	if errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.EPERM) {
+		_, err = copyDurable(from, to)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	return atomicfile.SyncDir(filepath.Dir(to))
 }
 
 // restoredDirMode is the mode of a directory a restore recreates because

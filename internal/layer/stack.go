@@ -1437,13 +1437,14 @@ func (s *Stacker) Rollback(module string) error {
 	return s.removeLedger(module)
 }
 
-// verifyRenameDir checks that path's parent directory allows modifying entries
-// and can be opened for fsync (as renameDurable requires).
+// verifyRenameDir checks that path's parent directory, or the nearest one
+// that exists if path is yet to be created, allows modifying entries and can
+// be opened for fsync (as renameDurable requires).
 func verifyRenameDir(path string) error {
 	if err := VerifyWritePrivilege(path); err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
+	dir := existingDir(filepath.Dir(path))
 	d, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("opening %q for fsync: %w", dir, err)
@@ -1513,13 +1514,31 @@ func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) err
 				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting backup %s: %v", e.Backup, berr))
 				continue
 			}
-			if backupExists {
-				if werr := verifyRenameDir(e.Backup); werr != nil {
+			fresh, uerr := s.retagged(e, newName)
+			if uerr != nil {
+				lookupErrs = append(lookupErrs, uerr.Error())
+				continue
+			}
+			if !backupExists {
+				continue // only the ledger changes
+			}
+			// The backup gains its new name in fresh's directory, which
+			// may be beside the host when the store is blocked, before it
+			// leaves its own.
+			if hit, perr := s.linkedParent(fresh); hit.dir != "" {
+				symlinkHits = append(symlinkHits, hit)
+				continue
+			} else if perr != nil {
+				lookupErrs = append(lookupErrs, perr.Error())
+				continue
+			}
+			for _, path := range []string{e.Backup, fresh} {
+				if werr := verifyRenameDir(path); werr != nil {
 					lookupErrs = append(lookupErrs, werr.Error())
 				}
 			}
-			if _, uerr := s.retagged(e, newName); uerr != nil {
-				lookupErrs = append(lookupErrs, uerr.Error())
+			if merr := movable(e.Backup, filepath.Dir(e.Backup), existingDir(filepath.Dir(fresh))); merr != nil {
+				lookupErrs = append(lookupErrs, fmt.Sprintf("cannot move %s to %s: %v", e.Backup, fresh, merr))
 			}
 		}
 	}
@@ -1569,6 +1588,49 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 	}
 	l, above := stack[pos], stack[pos+1:]
 
+	// Backups named after the old module are renamed so on-disk tags stay
+	// truthful. Each gains its new name, the ledger records it, and only then
+	// does the old name go, so a failure or crash at any point leaves every
+	// ledger naming a backup that exists (and at worst an extra name doctor
+	// lists). This comes first, so a failure leaves the layer's own ledger
+	// and links as they were; relinking below finds the new names through
+	// the same ledgers.
+	for _, other := range stack {
+		if other == nil || other == l {
+			continue
+		}
+		for i := range other.Entries {
+			e := &other.Entries[i]
+			if !s.taggedBy(*e, oldName) {
+				continue
+			}
+			fresh, err := s.retagged(*e, newName)
+			if err != nil {
+				return err
+			}
+			backupExists, err := statExists(e.Backup)
+			if err != nil {
+				return fmt.Errorf("checking backup %q: %w", e.Backup, err)
+			}
+			if backupExists {
+				if err := s.linkIn(e.Backup, fresh); err != nil {
+					return fmt.Errorf("renaming backup %q: %w", e.Backup, err)
+				}
+			}
+			old := e.Backup
+			e.Backup = fresh
+			if err := s.saveLedger(other); err != nil {
+				return err
+			}
+			if backupExists {
+				if err := removeDurable(old); err != nil {
+					return fmt.Errorf("removing the old name %q of backup %q: %w", old, fresh, err)
+				}
+				s.pruneStore(old)
+			}
+		}
+	}
+
 	oldRoot, newRoot := filepath.Join(oldDir, s.Subdir), filepath.Join(newDir, s.Subdir)
 	for i := range l.Entries {
 		e := &l.Entries[i]
@@ -1585,40 +1647,6 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 			}
 		}
 		e.Src = newSrc
-	}
-
-	// Backups named after the old module are renamed so on-disk tags stay truthful.
-	for _, other := range stack {
-		if other == nil || other == l {
-			continue
-		}
-		dirty := false
-		for i := range other.Entries {
-			e := &other.Entries[i]
-			if !s.taggedBy(*e, oldName) {
-				continue
-			}
-			fresh, err := s.retagged(*e, newName)
-			if err != nil {
-				return err
-			}
-			backupExists, err := statExists(e.Backup)
-			if err != nil {
-				return fmt.Errorf("checking backup %q: %w", e.Backup, err)
-			}
-			if backupExists {
-				if err := s.moveIn(e.Backup, fresh, nil); err != nil {
-					return fmt.Errorf("renaming backup %q: %w", e.Backup, err)
-				}
-				s.pruneStore(e.Backup)
-			}
-			e.Backup, dirty = fresh, true
-		}
-		if dirty {
-			if err := s.saveLedger(other); err != nil {
-				return err
-			}
-		}
 	}
 
 	// Whatever backups/<old>/ held has moved; drop the directory if it is empty.
