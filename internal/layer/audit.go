@@ -84,24 +84,48 @@ func (s *Stacker) inspectFinding(path string, err error) string {
 // auditDeployment reports the drift of entry idx's deployment and backup.
 func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string {
 	e := l.Entries[idx]
-	st, err := s.planStep(l, idx, above)
+	st, err := s.auditStep(l, idx, above)
 	if err != nil {
 		return []string{s.inspectFinding(e.Host, err)}
 	}
+	// auditStep can't see into a backup store this process can't read:
+	// root-only on the system half, which doctor checks without sudo. That
+	// is not the same as a missing backup, and only paths in that store may
+	// go unchecked; the host path is still judged. hiddenLoc: a lower
+	// layer's file, which lives at the backup path recorded above it.
+	hiddenBackup := s.BackupTag(e.Backup) != "" && unreadable(e.Backup)
+	hiddenLoc := st.loc != "" && s.BackupTag(st.loc) != "" && unreadable(st.loc)
+	// With the backup hidden, auditStep calls an edited host file finished,
+	// as after an interrupted teardown, and leaves a deployed copy
+	// unclassified, as one whose backup never got created. Root's teardown
+	// sees the backup and classes them as foreign and deployed.
+	var hostOwned, hostEdited bool
+	if hiddenBackup && st.next == nil && !st.foreign {
+		locExists, err := statExists(st.loc)
+		if err == nil && locExists {
+			hostOwned, err = owns(e, st.loc)
+		}
+		if err != nil {
+			return []string{s.inspectFinding(st.loc, err)}
+		}
+		hostEdited = locExists && !hostOwned && st.finished
+	}
 	var findings []string
 	switch {
-	case st.foreign:
+	case st.duplicate:
+		findings = append(findings, fmt.Sprintf("%s: an interrupted move left %s as a duplicate of the file there (turning the module off removes it)", e.Host, e.Backup))
+	case st.foreign, hostEdited:
 		findings = append(findings, fmt.Sprintf("%s was modified after activation (teardown will require -f)", st.loc))
 	case st.cache:
 		// A cache Python rewrote; the next restack removes it.
-	case !st.remove && !st.finished:
-		findings = append(findings, fmt.Sprintf("%s: deployment is missing", e.Host))
-	case st.remove && e.Kind == KindCopy:
+	case !hiddenLoc && e.Kind == KindCopy && (st.remove || hostOwned):
 		if f := s.attrDrift(e, st.loc); f != "" {
 			findings = append(findings, f)
 		}
+	case !hiddenLoc && !st.remove && !st.finished && !hostOwned:
+		findings = append(findings, fmt.Sprintf("%s: deployment is missing", e.Host))
 	}
-	if e.Backup != "" && !st.finished {
+	if e.Backup != "" && !hiddenBackup && !st.finished {
 		backupExists, berr := statExists(e.Backup)
 		if berr != nil {
 			findings = append(findings, s.inspectFinding(e.Backup, berr))
@@ -132,10 +156,18 @@ func (s *Stacker) attrDrift(e Entry, loc string) string {
 	return ""
 }
 
-// DanglingBackups looks next to every host path any known module can deploy
-// for files named <path>.orig, <path>.<module> or <path>.<tag>.<N> that no
-// ledger references. These are leftovers of crashes. The scan is bounded to
-// those paths; it never crawls the target.
+// ErrStoreUnreadable is returned when the backup store exists but this
+// process cannot read it. On the system half the store is root-only; doctor
+// says so once instead of treating the backups as missing.
+var ErrStoreUnreadable = errors.New("backup store is not readable; sudo is needed to verify it")
+
+// DanglingBackups lists the files in the backup store that no ledger
+// references, and looks next to every host path any known module can deploy
+// for the sidecar files: <path>.orig, <path>.<module> or <path>.<tag>.<N>,
+// which older versions left and arcus still uses where the store can't take
+// a file. These are leftovers of crashes. The sidecar scan is bounded to
+// those paths; it never crawls the target. A ledger's backup counts as
+// referenced by its exact recorded path, in the store or beside the host.
 func (s *Stacker) DanglingBackups() ([]string, error) {
 	tags := map[string]bool{"orig": true}
 	modules := make([]string, 0, len(s.Dirs))
@@ -196,6 +228,24 @@ func (s *Stacker) DanglingBackups() ([]string, error) {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
+	}
+
+	// Backups in the store are all arcus's own: any that no ledger names
+	// were left by a crash.
+	err = filepath.WalkDir(s.backupsDir(), func(p string, d iofs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if !referenced[p] {
+			dangling = append(dangling, p)
+		}
+		return nil
+	})
+	if errors.Is(err, iofs.ErrPermission) {
+		return dangling, fmt.Errorf("%w: %s", ErrStoreUnreadable, s.backupsDir())
+	}
+	if err != nil && !errors.Is(err, iofs.ErrNotExist) {
+		return nil, err
 	}
 	return dangling, nil
 }

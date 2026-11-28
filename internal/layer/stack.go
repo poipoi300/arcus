@@ -241,7 +241,7 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 			}
 		}
 		if e.Backup != "" {
-			if err := renameDurable(e.Host, e.Backup); err != nil {
+			if err := moveIn(e.Host, e.Backup, s.journalCopy(l, len(l.Entries)-1)); err != nil {
 				return fmt.Errorf("backing up %q to %q: %w", e.Host, e.Backup, err)
 			}
 			s.crashPoint()
@@ -254,6 +254,15 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 
 	l.Status = StatusActive
 	return s.saveLedger(l)
+}
+
+// journalCopy returns the journal of a move between the Host and Backup of
+// l's entry i, which marks the entry while the move copies.
+func (s *Stacker) journalCopy(l *Ledger, i int) func(copying bool) error {
+	return func(copying bool) error {
+		l.Entries[i].Copying = copying
+		return s.saveLedger(l)
+	}
 }
 
 func deploy(e Entry) error {
@@ -669,20 +678,53 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 		}
 	}
 
+	// A backup goes to the store unless storeOr keeps it beside the host,
+	// a backup chosen earlier in this pass is a file where it needs a
+	// directory, or the store is on another filesystem and a copy would
+	// strip the file or can't read it. reserved also holds the directories
+	// of the backups chosen so far, so a later one never takes their name.
+	backupFiles := map[string]bool{}
 	plan := make([]Entry, len(candidates))
 	for i, c := range candidates {
 		e := c.entry
 		if c.needBackup {
-			backup, err := uniquePath(e.Host+"."+ownerTag(e.Host, below), reserved)
+			tag := ownerTag(e.Host, below)
+			sidecar := e.Host + "." + tag
+			base := s.storeOr(s.backupPath(e.Host, tag), sidecar)
+			if base != sidecar && (dirIsFile(base, backupFiles) || movable(e.Host, existingDir(filepath.Dir(base)), filepath.Dir(e.Host)) != nil) {
+				base = sidecar
+			}
+			backup, err := uniquePath(base, reserved)
+			if unprivSystemPreview && errors.Is(err, iofs.ErrPermission) {
+				// The store is root-only; root picks the free name when it
+				// runs, and the preview shows only where the backup goes.
+				backup, err = base, nil
+			}
 			if err != nil {
 				return nil, err
 			}
 			e.Backup = backup
+			backupFiles[backup] = true
 			reserved[backup] = true
+			for dir := filepath.Dir(backup); !reserved[dir] && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+				reserved[dir] = true
+			}
 		}
 		plan[i] = e
 	}
 	return plan, nil
+}
+
+// dirIsFile reports whether a directory path needs is one of files.
+func dirIsFile(path string, files map[string]bool) bool {
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if files[dir] {
+			return true
+		}
+		if dir == filepath.Dir(dir) {
+			return false
+		}
+	}
 }
 
 // ownerTag names a backup after the layer whose file it holds: the topmost
@@ -706,6 +748,9 @@ type step struct {
 	foreign  bool   // loc holds something we did not put there
 	cache    bool   // loc holds a home-half bytecode cache Python rewrote; teardown removes it
 	finished bool   // a previous interrupted run already completed this step
+	// duplicate: an interrupted move across filesystems left the backup
+	// next to an identical host file
+	duplicate bool
 }
 
 // planStep classifies one entry. It is written so that re-running teardown
@@ -713,6 +758,24 @@ type step struct {
 // ErrNotExist and ENOTDIR count as absent; any other lookup or read error is
 // returned so teardown stops and keeps the entry.
 func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
+	return s.classify(l, idx, above, statExists)
+}
+
+// auditStep is planStep for a reader that may lack the rights to the backup
+// store, as doctor on the system half's root-only store: a path in it that
+// can't be looked up counts as absent, and Audit makes up for what that
+// hides. Everywhere else it is planStep.
+func (s *Stacker) auditStep(l *Ledger, idx int, above []*Ledger) (step, error) {
+	return s.classify(l, idx, above, func(path string) (bool, error) {
+		ok, err := statExists(path)
+		if err != nil && s.BackupTag(path) != "" && errors.Is(err, iofs.ErrPermission) {
+			return false, nil
+		}
+		return ok, err
+	})
+}
+
+func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(string) (bool, error)) (step, error) {
 	e := l.Entries[idx]
 	st := step{idx: idx}
 	for _, a := range above {
@@ -777,6 +840,27 @@ func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 			st.finished = true // original already restored by an interrupted run
 			return st, nil
 		}
+		if e.Copying {
+			// A move across filesystems copies before it removes the
+			// source, so a crash can leave both; the ledger marks that
+			// window. Outside it an identical host file is the user's,
+			// perhaps with an ACL the backup lacks, and the backup must
+			// stay. Activation crashed after copying the host's file into
+			// the backup: the host still holds it, and nothing was
+			// deployed. Teardown crashed after copying the backup back: the
+			// host already holds the restored original. Either way the host
+			// has the real file and the backup is a duplicate to drop. (A
+			// deployment identical to the backup was matched by owns above
+			// and is replaced by the backup, which is the same content.)
+			same, err := identical(st.loc, e.Backup)
+			if err != nil {
+				return st, fmt.Errorf("comparing %s with its backup %s: %w", st.loc, e.Backup, err)
+			}
+			if same {
+				st.duplicate = true
+				return st, nil
+			}
+		}
 	}
 
 	if st.next == nil && cacheEntry(e) && isWithin(st.loc, s.Target) {
@@ -791,8 +875,8 @@ func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 			}
 			if pyc {
 				// Ledgers written before 0.8.2 hold cache links, and Python replaces a
-				// cache by renaming a new file over it. This comes after finished, so
-				// an original a re-run already put back is kept.
+				// cache by renaming a new file over it. This comes after finished and
+				// duplicate, so an original a re-run already put back is kept.
 				st.cache = true
 				return st, nil
 			}
@@ -805,9 +889,9 @@ func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 
 // Deactivate removes module's layer. activeStack is the full current stack
 // (containing module). In force mode, files that were modified after
-// activation are moved aside to <path>.arcus-foreign[.N] instead of blocking;
-// arcus never deletes data it did not create, except a home-half bytecode
-// cache Python rewrote over one arcus deployed.
+// activation are moved aside to <StateDir>/foreign/<path>[.N] instead of
+// blocking; arcus never deletes data it did not create, except a home-half
+// bytecode cache Python rewrote over one arcus deployed.
 func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []string, force bool) error {
 	pos := slices.Index(activeStack, module)
 	if pos < 0 {
@@ -824,8 +908,8 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 	}
 
 	// Pre-flight: refuse before mutating anything if a path lies below a
-	// symlinked parent or cannot be looked up (neither is overridden by -f),
-	// or if unforced and foreign.
+	// symlinked parent, cannot be looked up, or has a backup that can't come
+	// back (none is overridden by -f), or if unforced and foreign.
 	var symlinkHits []symlinkHit
 	var lookupErrs, foreign []string
 	for i, e := range l.Entries {
@@ -846,6 +930,10 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting backup %s: %v", e.Backup, berr))
 				continue
 			}
+		}
+		if err := s.restoreProblem(e, st); err != nil {
+			lookupErrs = append(lookupErrs, err.Error())
+			continue
 		}
 		if st.foreign {
 			foreign = append(foreign, st.loc)
@@ -887,6 +975,24 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 	return s.removeLedger(module)
 }
 
+// restoreProblem returns why the backup step st restores to e's host can't
+// be restored there, or nil if it can or nothing is restored: across
+// filesystems the restore copies, and some files can't be copied. It is
+// checked before teardown removes or moves aside anything at the host. A
+// symlinked parent is refused before, by symlinkProblem.
+func (s *Stacker) restoreProblem(e Entry, st step) error {
+	if st.finished || st.duplicate || st.next != nil || e.Backup == "" {
+		return nil
+	}
+	if ok, err := statExists(e.Backup); err != nil || !ok {
+		return err
+	}
+	if err := movable(e.Backup, filepath.Dir(e.Backup), existingDir(filepath.Dir(e.Host))); err != nil {
+		return fmt.Errorf("cannot restore %q to %q: %w", e.Backup, e.Host, err)
+	}
+	return nil
+}
+
 func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool) error {
 	e := l.Entries[idx]
 	if err := s.symlinkProblem(e.Host); err != nil {
@@ -902,22 +1008,38 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 	if st.foreign && !force {
 		return fmt.Errorf("%w: %s changed during teardown", ErrForeign, st.loc)
 	}
+	if err := s.restoreProblem(e, st); err != nil {
+		return err
+	}
+
+	if st.duplicate {
+		// A restore whose directory fsync failed leaves the host's copy
+		// published but not durable; the backup goes only once it is. (The
+		// copy's content was fsynced before it was renamed into place.)
+		if err := syncCopyDir(e.Host); err != nil {
+			return fmt.Errorf("syncing the directory of %q before removing the duplicate backup %q: %w", e.Host, e.Backup, err)
+		}
+		if err := removeDurable(e.Backup); err != nil {
+			return fmt.Errorf("removing the duplicate backup %q: %w", e.Backup, err)
+		}
+		s.pruneStore(e.Backup)
+		return nil
+	}
 
 	switch {
 	case st.remove || st.cache:
 		if err := removeDurable(st.loc); err != nil {
 			return fmt.Errorf("removing %q: %w", st.loc, err)
 		}
+		s.pruneStore(st.loc)
 		s.crashPoint()
 	case st.foreign:
-		aside, err := uniquePath(st.loc+".arcus-foreign", nil)
+		aside, note, err := s.setAside(e.Host, st.loc)
 		if err != nil {
-			return fmt.Errorf("choosing aside path for %q: %w", st.loc, err)
-		}
-		if err := renameDurable(st.loc, aside); err != nil {
 			return fmt.Errorf("moving modified %q aside: %w", st.loc, err)
 		}
-		s.Warn("%s was modified after activation; preserved as %s", st.loc, aside)
+		s.pruneStore(st.loc)
+		s.Warn("%s was modified after activation; preserved as %s%s", st.loc, aside, note)
 		s.crashPoint()
 	}
 
@@ -940,12 +1062,75 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 			if hostExists {
 				return fmt.Errorf("cannot restore %q: %q is occupied", e.Backup, e.Host)
 			}
-			if err := renameDurable(e.Backup, e.Host); err != nil {
+			// The user replaced a directory on the way with a file. A backup
+			// beside the host went with the directory; one in the store
+			// stays there, and doctor lists it as no ledger's.
+			if file, err := s.fileAsParent(e.Host); err != nil {
+				return err
+			} else if file != "" {
+				s.Warn("%s is no longer a directory, so %s can't be restored to %s; it is kept, and 'arcus doctor' lists it", file, e.Backup, e.Host)
+				return nil
+			}
+			// The directory may be gone, removed by the user along with our
+			// deployment; without it the restore fails and stops the whole
+			// removal.
+			if err := mkdirAllDurable(filepath.Dir(e.Host), s.restoredDirMode()); err != nil {
+				return fmt.Errorf("recreating the directory of %q: %w", e.Host, err)
+			}
+			if err := moveDurable(e.Backup, e.Host, s.journalCopy(l, idx)); err != nil {
 				return fmt.Errorf("restoring %q to %q: %w", e.Backup, e.Host, err)
 			}
+			s.pruneStore(e.Backup)
 		}
 	}
 	return nil
+}
+
+// fileAsParent returns the first existing path between Target and host that
+// is not a directory, or "". symlinkProblem has refused symlinks before.
+func (s *Stacker) fileAsParent(host string) (string, error) {
+	var dirs []string
+	for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
+		dirs = append([]string{dir}, dirs...)
+	}
+	for _, dir := range dirs {
+		info, err := os.Lstat(dir)
+		if isAbsent(err) {
+			return "", nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("inspecting %s: %w", dir, err)
+		}
+		if !info.IsDir() {
+			return dir, nil
+		}
+	}
+	return "", nil
+}
+
+// setAside moves loc, an edit of host's deployment, to the store's foreign/
+// and returns where it went, with a note when it stays beside loc instead:
+// when a file in the store blocks the way (storeOr), or when it can't be
+// copied to the state directory's filesystem (a directory, a special file,
+// or a file with extended attributes).
+func (s *Stacker) setAside(host, loc string) (aside, note string, err error) {
+	if aside = s.storeOr(s.storePath(s.foreignDir(), host), ""); aside == "" {
+		note = " (the store holds a file where its directory would go, so it stays here)"
+	} else {
+		if aside, err = uniquePath(aside, nil); err != nil {
+			return "", "", err
+		}
+		err = moveIn(loc, aside, nil)
+		if !errors.Is(err, errCannotCopy) {
+			return aside, "", err
+		}
+		s.pruneStore(aside)
+		note = " (it can't be copied to another filesystem, so it stays here)"
+	}
+	if aside, err = uniquePath(loc+".arcus-foreign", nil); err != nil {
+		return "", "", err
+	}
+	return aside, note, renameDurable(loc, aside)
 }
 
 // HoldLedger is the ledger that keeps the directories of the layers a
@@ -1251,7 +1436,7 @@ func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) err
 			continue
 		}
 		for _, e := range other.Entries {
-			if tag, ok := strings.CutPrefix(e.Backup, e.Host+"."); !ok || backupTag(tag) != oldName {
+			if !s.taggedBy(e, oldName) {
 				continue
 			}
 			if dir, perr := s.parentLink(e.Backup); dir != "" {
@@ -1271,7 +1456,7 @@ func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) err
 					lookupErrs = append(lookupErrs, werr.Error())
 				}
 			}
-			if _, uerr := uniquePath(e.Host+"."+newName, nil); uerr != nil {
+			if _, uerr := s.retagged(e, newName); uerr != nil {
 				lookupErrs = append(lookupErrs, uerr.Error())
 			}
 		}
@@ -1281,6 +1466,28 @@ func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) err
 		return fmt.Errorf("cannot rename %q, nothing was changed in its %s files:\n  %s", oldName, s.Subdir, strings.Join(all, "\n  "))
 	}
 	return nil
+}
+
+// taggedBy reports whether e's backup is named after module: backups/<module>/
+// in the store, or the sidecar form older versions left next to the host,
+// ".<module>" or ".<module>.<N>".
+func (s *Stacker) taggedBy(e Entry, module string) bool {
+	if s.BackupTag(e.Backup) == module {
+		return true
+	}
+	tag, ok := strings.CutPrefix(e.Backup, e.Host+".")
+	return ok && backupTag(tag) == module
+}
+
+// retagged returns the free path a backup taggedBy the old name moves to for
+// newName, in the same form: the store, unless storeOr keeps it beside the
+// host, or a sidecar.
+func (s *Stacker) retagged(e Entry, newName string) (string, error) {
+	sidecar := e.Host + "." + newName
+	if s.BackupTag(e.Backup) != "" {
+		return uniquePath(s.storeOr(s.backupPath(e.Host, newName), sidecar), nil)
+	}
+	return uniquePath(sidecar, nil)
 }
 
 // Rename moves a layer's ledger and live symlinks from oldName to newName
@@ -1326,11 +1533,10 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 		dirty := false
 		for i := range other.Entries {
 			e := &other.Entries[i]
-			// Only ".<old>" or ".<old>.<N>".
-			if tag, ok := strings.CutPrefix(e.Backup, e.Host+"."); !ok || backupTag(tag) != oldName {
+			if !s.taggedBy(*e, oldName) {
 				continue
 			}
-			fresh, err := uniquePath(e.Host+"."+newName, nil)
+			fresh, err := s.retagged(*e, newName)
 			if err != nil {
 				return err
 			}
@@ -1339,9 +1545,10 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 				return fmt.Errorf("checking backup %q: %w", e.Backup, err)
 			}
 			if backupExists {
-				if err := renameDurable(e.Backup, fresh); err != nil {
+				if err := moveIn(e.Backup, fresh, nil); err != nil {
 					return fmt.Errorf("renaming backup %q: %w", e.Backup, err)
 				}
+				s.pruneStore(e.Backup)
 			}
 			e.Backup, dirty = fresh, true
 		}
@@ -1350,6 +1557,11 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 				return err
 			}
 		}
+	}
+
+	// Whatever backups/<old>/ held has moved; drop the directory if it is empty.
+	if syscall.Rmdir(filepath.Join(s.backupsDir(), oldName)) == nil {
+		_ = atomicfile.SyncDir(s.backupsDir())
 	}
 
 	l.Module = newName

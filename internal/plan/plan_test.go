@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
@@ -224,7 +225,7 @@ func TestMergeByStageAndHash(t *testing.T) {
 	if Hash(a) != Hash(b) {
 		t.Error("hash must be deterministic")
 	}
-	b[0].Changes = append(b[0].Changes, "! /etc/x.conf (kept as x.conf.orig)")
+	b[0].Changes = append(b[0].Changes, "! /etc/x.conf (kept in arcus backups: orig)")
 	if Hash(a) != Hash(b) {
 		t.Error("a file that an earlier stage created must not change the hash")
 	}
@@ -1253,6 +1254,8 @@ func TestHomeLinkCollisions(t *testing.T) {
 		if err := l.Activate(context.Background(), "a", nil); err != nil {
 			t.Fatal(err)
 		}
+		// A ledger an older version wrote keeps the backup beside the host.
+		legacyBackups(t, l, stateDir, "a")
 		// Move managed -> real and link managed -> real; ledger still records managed/rc(.orig).
 		if err := os.Rename(filepath.Join(home, "managed"), filepath.Join(home, "real")); err != nil {
 			t.Fatal(err)
@@ -1307,6 +1310,8 @@ func TestHomeLinkCollisions(t *testing.T) {
 		if err := l.Activate(context.Background(), "a", nil); err != nil {
 			t.Fatal(err)
 		}
+		// A ledger an older version wrote keeps the backup beside the host.
+		legacyBackups(t, l, stateDir, "a")
 		// Drop home file from a so only the ledger (restacking after Link) holds it.
 		if err := os.RemoveAll(filepath.Join(dirs["a"], "home")); err != nil {
 			t.Fatal(err)
@@ -1623,4 +1628,32 @@ func TestUnitAlsoRemovals(t *testing.T) {
 			t.Fatalf("leaving module's own home/ unit should be allowed, got %v", err)
 		}
 	})
+}
+
+// legacyBackups moves the backups of module's ledger in the stacker l, whose
+// state directory is stateDir, out of the store to <host>.orig beside the host
+// and records them there, as ledgers older versions wrote name them.
+func legacyBackups(t *testing.T, l *layer.Stacker, stateDir, module string) {
+	t.Helper()
+	led, err := l.LoadLedger(module)
+	if err != nil || led == nil {
+		t.Fatalf("ledger %s: %v", module, err)
+	}
+	for i, e := range led.Entries {
+		if e.Backup == "" {
+			continue
+		}
+		sidecar := e.Host + ".orig"
+		if err := os.Rename(e.Backup, sidecar); err != nil {
+			t.Fatal(err)
+		}
+		led.Entries[i].Backup = sidecar
+	}
+	data, err := json.MarshalIndent(led, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "ledger", module+".json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
