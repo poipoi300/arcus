@@ -1171,13 +1171,19 @@ func (s *Stacker) fileAsParent(host string) (string, error) {
 }
 
 // setAside moves loc, an edit of host's deployment, to the store's foreign/
-// and returns where it went, with a note when it stays beside loc instead:
-// when a file in the store blocks the way (storeOr), or when it can't be
-// copied to the state directory's filesystem (a directory, a special file,
-// or a file with extended attributes).
+// and returns where it went, with a note when it is kept as
+// <path>.arcus-foreign instead: when a file in the store blocks the way
+// (storeOr), or when it can't be copied to the state directory's filesystem
+// (a directory, a special file, or a file with extended attributes). That
+// path is beside loc, or beside the host when loc is an upper layer's backup
+// in the store: a file left there would be one no ledger names.
 func (s *Stacker) setAside(host, loc string) (aside, note string, err error) {
+	beside, where := loc, "so it stays here"
+	if s.BackupTag(loc) != "" {
+		beside, where = host, "so it is kept beside the host"
+	}
 	if aside = s.storeOr(s.storePath(s.foreignDir(), host), ""); aside == "" {
-		note = " (the store holds a file where its directory would go, so it stays here)"
+		note = " (the store holds a file where its directory would go, " + where + ")"
 	} else {
 		if aside, err = uniquePath(aside, nil); err != nil {
 			return "", "", err
@@ -1187,12 +1193,12 @@ func (s *Stacker) setAside(host, loc string) (aside, note string, err error) {
 			return aside, "", err
 		}
 		s.pruneStore(aside)
-		note = " (it can't be copied to another filesystem, so it stays here)"
+		note = " (it can't be copied to another filesystem, " + where + ")"
 	}
-	if aside, err = uniquePath(loc+".arcus-foreign", nil); err != nil {
+	if aside, err = uniquePath(beside+".arcus-foreign", nil); err != nil {
 		return "", "", err
 	}
-	return aside, note, moveName(loc, aside)
+	return aside, note, s.moveIn(loc, aside, nil)
 }
 
 // HoldLedger is the ledger that keeps the directories of the layers a

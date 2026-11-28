@@ -98,8 +98,11 @@ func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string 
 	// With the backup hidden, auditStep calls an edited host file finished,
 	// as after an interrupted teardown, and leaves a deployed copy
 	// unclassified, as one whose backup never got created. Root's teardown
-	// sees the backup and classes them as foreign and deployed.
-	var hostOwned, hostEdited bool
+	// sees the backup and classes them as foreign and deployed, or, inside
+	// an interrupted copy (the ledger's mark), compares the host file with
+	// the backup and drops the backup if it is a duplicate, which this
+	// reader can't check.
+	var hostOwned, hostEdited, hiddenCopy bool
 	if hiddenBackup && st.next == nil && !st.foreign {
 		locExists, err := statExists(st.loc)
 		if err == nil && locExists {
@@ -108,12 +111,15 @@ func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string 
 		if err != nil {
 			return []string{s.inspectFinding(st.loc, err)}
 		}
-		hostEdited = locExists && !hostOwned && st.finished
+		hiddenCopy = locExists && e.Copying
+		hostEdited = locExists && !hostOwned && st.finished && !e.Copying
 	}
 	var findings []string
 	switch {
 	case st.duplicate:
 		findings = append(findings, fmt.Sprintf("%s: an interrupted move left %s as a duplicate of the file there (turning the module off removes it)", e.Host, e.Backup))
+	case hiddenCopy:
+		findings = append(findings, fmt.Sprintf("%s: an interrupted move left %s, which can't be compared with the file there without root (turning the module off removes it if it is a duplicate)", e.Host, e.Backup))
 	case st.foreign, hostEdited:
 		findings = append(findings, fmt.Sprintf("%s was modified after activation (teardown will require -f)", st.loc))
 	case st.cache:

@@ -1527,6 +1527,81 @@ func TestRenameChecksEveryRetagDestination(t *testing.T) {
 	}
 }
 
+// Splicing out a lower layer whose deployment was edited (it lives at the
+// upper layer's backup, in the store) moves the edit to foreign/. When a
+// file in foreign/ blocks its way, it is kept beside the host, not as a
+// file in the store no ledger names.
+func TestSplicedEditBlockedFromForeignIsKeptBesideTheHost(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		blocker := filepath.Join(sb.s.StateDir, "foreign", "etc", "sub")
+		must(t, os.MkdirAll(filepath.Dir(blocker), 0o700))
+		must(t, os.WriteFile(blocker, []byte("aside earlier"), 0o600))
+		sb.hostFile("sub/rc", "original")
+		sb.moduleFile("a", "sub/rc", "from a")
+		sb.moduleFile("b", "sub/rc", "from b")
+		must(t, sb.activate("a"))
+		must(t, sb.activate("b"))
+		lb, err := sb.s.LoadLedger("b")
+		must(t, err)
+		must(t, os.Remove(lb.Entries[0].Backup))
+		must(t, os.WriteFile(lb.Entries[0].Backup, []byte("edited"), 0o644))
+
+		sb.warns = nil
+		must(t, sb.deactivate("a", true))
+		if got := sb.read("sub/rc.arcus-foreign"); got != "edited" {
+			t.Errorf("sub/rc.arcus-foreign = %q", got)
+		}
+		if len(sb.warns) != 1 || !strings.Contains(sb.warns[0], "kept beside the host") {
+			t.Errorf("warnings = %v", sb.warns)
+		}
+		if dangling, err := sb.s.DanglingBackups(); err != nil || len(dangling) != 0 {
+			t.Errorf("dangling = %v (%v)", dangling, err)
+		}
+		must(t, sb.deactivate("b", false))
+		if got := sb.read("sub/rc"); got != "original" {
+			t.Errorf("sub/rc = %q", got)
+		}
+	})
+}
+
+// Doctor audits the system half without root, so it can't read the store.
+// A copy interrupted inside the ledger's mark leaves the host file and the
+// backup; root's teardown compares them, and the audit says so instead of
+// calling the host file an edit that needs -f.
+func TestAuditOfAnInterruptedCopyWithAnUnreadableStore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed as root")
+	}
+	sb := newSandbox(t, halves[1])
+	copyMoves(t, true)
+	sb.hostFile("f", "ORIGINAL")
+	sb.moduleFile("p", "f", "p")
+	must(t, sb.activate("p"))
+	func() {
+		afterCopy = func() { panic(crash{}) }
+		defer func() {
+			afterCopy = nil
+			if _, ok := recover().(crash); !ok {
+				t.Fatal("the restore did not copy")
+			}
+		}()
+		_ = sb.s.Deactivate(context.Background(), "p", sb.stack, false)
+	}()
+	must(t, os.Chmod(sb.s.backupsDir(), 0))
+	t.Cleanup(func() { _ = os.Chmod(sb.s.backupsDir(), 0o700) })
+
+	findings, err := sb.s.Audit("p", sb.stack)
+	must(t, err)
+	if len(findings) != 1 || strings.Contains(findings[0], "modified") || !strings.Contains(findings[0], "interrupted move") {
+		t.Errorf("findings = %q, want only the interrupted move", findings)
+	}
+	must(t, os.Chmod(sb.s.backupsDir(), 0o700))
+	must(t, sb.deactivate("p", false))
+	if got := sb.read("f"); got != "ORIGINAL" {
+		t.Errorf("f = %q", got)
+	}
+}
+
 // The system half's store is root-only, and the user previews that half
 // without sudo. The preview still plans the backup into the store (root
 // picks the free name when it runs) instead of failing on the store's
