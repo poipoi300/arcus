@@ -974,6 +974,38 @@ func TestCrossMount(t *testing.T) {
 	}
 }
 
+// Mounts are told apart by looking the directories up, which needs no
+// access to them: a rename probe out of a directory this process can't
+// search fails with EACCES before the kernel compares mounts.
+func TestCrossMountOfAnUnsearchableDirectory(t *testing.T) {
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	must(t, os.Mkdir(locked, 0))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	if cross, err := crossMount(locked, "/proc"); err != nil || !cross {
+		t.Errorf("crossMount(locked, /proc) = %v, %v; want another mount", cross, err)
+	}
+	if cross, err := crossMount(locked, dir); err != nil || cross {
+		t.Errorf("crossMount(locked, its parent) = %v, %v; want the same mount", cross, err)
+	}
+}
+
+// A copy keeps setuid, setgid and the sticky bit, so a file that lacks one
+// its backup has is not the backup's duplicate.
+func TestIdenticalComparesSpecialModeBits(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	must(t, os.WriteFile(a, []byte("same"), 0o755))
+	must(t, os.WriteFile(b, []byte("same"), 0o755))
+	if same, err := identical(a, b); err != nil || !same {
+		t.Fatalf("identical before chmod = %v, %v", same, err)
+	}
+	must(t, os.Chmod(b, 0o755|os.ModeSetuid))
+	if same, err := identical(a, b); err != nil || same {
+		t.Errorf("identical with setuid on one side = %v, %v; want different", same, err)
+	}
+}
+
 // writeOldLedger writes module's ledger as arcus 0.10 with the backup store
 // wrote it, and puts each entry's deployment in place: at the host, or at
 // the backup the entry above records for it (loc). backups maps a host path
@@ -1116,5 +1148,30 @@ func TestPreviewWithAnUnreadableStore(t *testing.T) {
 	must(t, err)
 	if len(plan) != 1 || sb.s.BackupTag(plan[0].Backup) != "orig" {
 		t.Fatalf("plan = %+v, want b.conf backed up into the store", plan)
+	}
+}
+
+// Across filesystems a backup is copied, and root can read a root-only
+// original that the user previewing the system half can't. The preview
+// plans it into the store, where root puts it, not beside the host.
+func TestPreviewPlansAnUnreadableOriginalIntoTheStore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed as root")
+	}
+	copyMoves(t, true)
+	sb := newSandbox(t, halves[1])
+	sb.hostFile("a.conf", "A")
+	sb.moduleFile("p", "a.conf", "p")
+	must(t, sb.activate("p"))
+	must(t, os.Chmod(sb.s.backupsDir(), 0))
+	t.Cleanup(func() { _ = os.Chmod(sb.s.backupsDir(), 0o700) })
+	must(t, os.Chmod(sb.hostFile("secret.conf", "S"), 0))
+	sb.moduleFile("q", "secret.conf", "q")
+
+	sb.module("q")
+	plan, err := sb.s.Preview("q", sb.stack, nil)
+	must(t, err)
+	if len(plan) != 1 || sb.s.BackupTag(plan[0].Backup) != "orig" {
+		t.Fatalf("plan = %+v, want secret.conf backed up into the store", plan)
 	}
 }

@@ -691,7 +691,11 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 			tag := ownerTag(e.Host, below)
 			sidecar := e.Host + "." + tag
 			base := s.storeOr(s.backupPath(e.Host, tag), sidecar)
-			if base != sidecar && (dirIsFile(base, backupFiles) || movable(e.Host, existingDir(filepath.Dir(base)), filepath.Dir(e.Host)) != nil) {
+			merr := movable(e.Host, existingDir(filepath.Dir(base)), filepath.Dir(e.Host))
+			if unprivSystemPreview && errors.Is(merr, iofs.ErrPermission) {
+				merr = nil // root can read what this preview can't
+			}
+			if base != sidecar && (dirIsFile(base, backupFiles) || merr != nil) {
 				base = sidecar
 			}
 			backup, err := uniquePath(base, reserved)

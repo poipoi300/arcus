@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/grunclepug/arcus/internal/atomicfile"
 )
 
@@ -472,12 +474,8 @@ func syncFileFS(f *os.File) error {
 // writeback error.
 func syncfs(fd uintptr) error {
 	for {
-		_, _, errno := syscall.Syscall(sysSyncfs, fd, 0, 0)
-		if errno == 0 {
-			return nil
-		}
-		if errno != syscall.EINTR {
-			return errno
+		if err := unix.Syncfs(int(fd)); !errors.Is(err, unix.EINTR) {
+			return err
 		}
 	}
 }
@@ -526,12 +524,16 @@ func copyable(path string, info os.FileInfo) error {
 	case info.Mode()&os.ModeSymlink != 0:
 		return nil
 	case info.Mode().IsRegular():
+		// Attributes first: listing them needs no read access, so a
+		// preview that can't open a root-only file still sees them.
+		if err := noXattrs(path); err != nil {
+			return err
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			return fmt.Errorf("%w: %w", err, errCannotCopy)
 		}
-		f.Close()
-		return noXattrs(path)
+		return f.Close()
 	}
 	return fmt.Errorf("%s is neither a regular file nor a symlink: %w", path, errCannotCopy)
 }
@@ -551,11 +553,13 @@ func movable(from, storeDir, hostDir string) error {
 	return copyable(from, info)
 }
 
-// crossMount reports whether a rename between storeDir and hostDir fails with
-// EXDEV. It is exact where comparing devices is not: a bind mount reports the
-// same device but still refuses the rename. It renames a name that doesn't
-// exist in storeDir, which is arcus's own: the kernel compares the two
-// directories' mounts before it looks the source up, so nothing moves.
+// crossMount reports whether storeDir and hostDir lie on different mounts,
+// where a rename between them fails with EXDEV: a different mount ID (a bind
+// mount shares its device but not its mount) or a different device (btrfs
+// subvolumes share a mount but not a device). It only looks the two
+// directories up, which needs no access to either. A kernel without mount
+// IDs (before 5.8) counts them as different mounts, which only keeps a file
+// a copy can't carry beside the host.
 func crossMount(storeDir, hostDir string) (bool, error) {
 	if storeDir == hostDir {
 		return false, nil
@@ -563,16 +567,34 @@ func crossMount(storeDir, hostDir string) (bool, error) {
 	if forceExdev {
 		return true, nil
 	}
-	probe, err := uniquePath(filepath.Join(storeDir, ".arcus-probe"), nil)
-	if errors.Is(err, iofs.ErrPermission) {
-		// Where this process can't look up a name, it can't rename one
-		// away either, while the mounts are still compared first.
-		probe, err = filepath.Join(storeDir, ".arcus-probe"), nil
-	}
+	a, err := mountOf(storeDir)
 	if err != nil {
 		return false, err
 	}
-	return errors.Is(syscall.Rename(probe, filepath.Join(hostDir, ".arcus-probe")), syscall.EXDEV), nil
+	b, err := mountOf(hostDir)
+	if err != nil {
+		return false, err
+	}
+	return a.mnt == 0 || a != b, nil
+}
+
+// mount identifies the mount and device a path is on; mnt is 0 when the
+// kernel reports no mount ID.
+type mount struct {
+	mnt          uint64
+	major, minor uint32
+}
+
+func mountOf(path string) (mount, error) {
+	var stx unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, 0, unix.STATX_MNT_ID, &stx); err != nil {
+		return mount{}, fmt.Errorf("inspecting %s: %w", path, err)
+	}
+	m := mount{major: stx.Dev_major, minor: stx.Dev_minor}
+	if stx.Mask&unix.STATX_MNT_ID != 0 {
+		m.mnt = stx.Mnt_id
+	}
+	return m, nil
 }
 
 // existingDir returns dir or its nearest ancestor that exists.
@@ -678,7 +700,7 @@ func identical(a, b string) (bool, error) {
 		tb, err := os.Readlink(b)
 		return err == nil && ta == tb, err
 	case ia.Mode().IsRegular() && ib.Mode().IsRegular():
-		if ia.Mode().Perm() != ib.Mode().Perm() {
+		if ia.Mode() != ib.Mode() { // a copy keeps setuid, setgid and sticky too
 			return false, nil
 		}
 		ha, err := hashFile(a)
