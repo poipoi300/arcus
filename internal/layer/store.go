@@ -62,11 +62,11 @@ func (s *Stacker) BackupTag(backup string) string {
 	return tag
 }
 
-// moveIn moves from to a path in the store, creating its parent directories.
-// They are arcus's own data, so no ledger records them. journal is as for
-// moveDurable.
-func moveIn(from, to string, journal func(copying bool) error) error {
-	if err := mkdirAllDurable(filepath.Dir(to), 0o700); err != nil {
+// moveIn moves from to a path in the store, or beside a host where the
+// store can't take it, creating its parent directories. They are arcus's
+// own data, so no ledger records them. journal is as for moveDurable.
+func (s *Stacker) moveIn(from, to string, journal func(copying bool) error) error {
+	if err := s.mkdirAllDurable(filepath.Dir(to), 0o700); err != nil {
 		return err
 	}
 	return moveDurable(from, to, journal)
@@ -86,20 +86,29 @@ func (s *Stacker) restoredDirMode() fs.FileMode {
 	return 0o700
 }
 
-// mkdirAllDurable creates dir and its missing parents, then fsyncs the
-// directory that gained each of them: a file moved into dir is lost with
-// its directory if the directory's own entry never reached the disk.
-func mkdirAllDurable(dir string, mode fs.FileMode) error {
-	missing, err := missingDirs(dir)
-	if err != nil {
-		return err
-	}
+// mkdirAllDurable creates dir and its missing parents, then makes the
+// entry of dir and of every ancestor below the half's root durable (syncChain).
+func (s *Stacker) mkdirAllDurable(dir string, mode fs.FileMode) error {
 	if err := os.MkdirAll(dir, mode); err != nil {
 		return fmt.Errorf("creating %q: %w", dir, err)
 	}
-	for _, d := range missing {
-		if err := atomicfile.SyncDir(filepath.Dir(d)); err != nil {
-			return err
+	root := s.Target
+	if isWithin(dir, s.StateDir) {
+		// The state directory itself may be new.
+		root = filepath.Dir(s.StateDir)
+	}
+	return syncChain(dir, root)
+}
+
+// syncChain fsyncs the parent of dir and of each of its ancestors below
+// root: a file moved into dir is lost with a directory whose own entry never
+// reached the disk. It syncs every one, not only those it created: a retry
+// can't tell the directories an earlier attempt created and failed to sync
+// from those that were always there.
+func syncChain(dir, root string) error {
+	for d := dir; d != root && isWithin(d, root) && d != filepath.Dir(d); d = filepath.Dir(d) {
+		if err := syncParent(d); err != nil {
+			return fmt.Errorf("syncing the directory that holds %q: %w", d, err)
 		}
 	}
 	return nil

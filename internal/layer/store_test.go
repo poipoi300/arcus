@@ -223,7 +223,8 @@ func TestCopyDurable(t *testing.T) {
 
 	out := filepath.Join(dir, "out")
 	must(t, os.Mkdir(out, 0o755))
-	must(t, copyDurable(src, filepath.Join(out, "dst")))
+	_, err := copyDurable(src, filepath.Join(out, "dst"))
+	must(t, err)
 	info, err := os.Lstat(filepath.Join(out, "dst"))
 	must(t, err)
 	if data, _ := os.ReadFile(filepath.Join(out, "dst")); string(data) != "content" || info.Mode().Perm() != 0o640 || !info.ModTime().Equal(mtime) {
@@ -233,12 +234,13 @@ func TestCopyDurable(t *testing.T) {
 		t.Errorf("owner = %d, want %d", st.Uid, os.Getuid())
 	}
 
-	must(t, copyDurable(filepath.Join(dir, "link"), filepath.Join(out, "link")))
+	_, err = copyDurable(filepath.Join(dir, "link"), filepath.Join(out, "link"))
+	must(t, err)
 	if got, err := os.Readlink(filepath.Join(out, "link")); err != nil || got != "target" {
 		t.Errorf("link = %q, %v", got, err)
 	}
 
-	if err := copyDurable(filepath.Join(dir, "fifo"), filepath.Join(out, "fifo")); err == nil {
+	if _, err := copyDurable(filepath.Join(dir, "fifo"), filepath.Join(out, "fifo")); err == nil {
 		t.Error("a fifo must be refused")
 	}
 	if entries, _ := os.ReadDir(out); len(entries) != 2 {
@@ -358,7 +360,7 @@ func TestFileWithXattrsIsNotCopiedAcrossFilesystems(t *testing.T) {
 	src := filepath.Join(dir, "src")
 	must(t, os.WriteFile(src, []byte("x"), 0o600))
 	setXattr(t, src)
-	if err := copyDurable(src, filepath.Join(dir, "dst")); !errors.Is(err, errCannotCopy) {
+	if _, err := copyDurable(src, filepath.Join(dir, "dst")); !errors.Is(err, errCannotCopy) {
 		t.Errorf("copyDurable = %v, want errCannotCopy", err)
 	}
 	if exists(filepath.Join(dir, "dst")) {
@@ -852,12 +854,158 @@ func TestMoveDurableRefusesAnOccupiedDestination(t *testing.T) {
 		from, to := filepath.Join(dir, "from"), filepath.Join(dir, "sub", "to")
 		must(t, os.WriteFile(from, []byte("from"), 0o644))
 		must(t, os.WriteFile(to, []byte("to"), 0o644))
-		if err := moveDurable(from, to, nil); !errors.Is(err, os.ErrExist) {
+		var marks []bool
+		journal := func(copying bool) error { marks = append(marks, copying); return nil }
+		if err := moveDurable(from, to, journal); !errors.Is(err, os.ErrExist) {
 			t.Errorf("exdev=%v: moveDurable = %v, want ErrExist", exdev, err)
 		}
 		if got, _ := os.ReadFile(to); string(got) != "to" || !exists(from) {
 			t.Errorf("exdev=%v: to = %q, from exists = %v", exdev, got, exists(from))
 		}
+		if exdev && !slices.Equal(marks, []bool{true, false}) {
+			t.Errorf("journal = %v, want the mark set and cleared: no copy of ours appeared", marks)
+		}
+		if entries, _ := os.ReadDir(filepath.Join(dir, "sub")); len(entries) != 1 {
+			t.Errorf("exdev=%v: sub/ holds %v, want only to", exdev, entries)
+		}
+	}
+}
+
+// A copy only ever appears where nothing is: one that turns up while the
+// copy is written is kept, and the copy's temp file goes.
+func TestCopyDurableNeverReplaces(t *testing.T) {
+	dir := t.TempDir()
+	from, to := filepath.Join(dir, "from"), filepath.Join(dir, "to")
+	must(t, os.WriteFile(from, []byte("from"), 0o644))
+	must(t, os.WriteFile(to, []byte("appeared"), 0o644))
+	if copied, err := copyDurable(from, to); !errors.Is(err, os.ErrExist) || copied != nil {
+		t.Errorf("copyDurable = %v, %v; want ErrExist and no copy", copied, err)
+	}
+	if got, _ := os.ReadFile(to); string(got) != "appeared" {
+		t.Errorf("to = %q", got)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Errorf("files = %v, want only from and to", entries)
+	}
+}
+
+// An edit saved to the source after it was copied, before it is removed,
+// fails the move and keeps both: the source with the edit, the copy without.
+func TestMoveKeepsASourceEditedDuringTheCopy(t *testing.T) {
+	copyMoves(t, true)
+	dir := t.TempDir()
+	must(t, os.Mkdir(filepath.Join(dir, "sub"), 0o755))
+	from, to := filepath.Join(dir, "from"), filepath.Join(dir, "sub", "to")
+	must(t, os.WriteFile(from, []byte("old"), 0o644))
+	afterCopy = func() { must(t, os.WriteFile(from, []byte("edited"), 0o644)) }
+	t.Cleanup(func() { afterCopy = nil })
+
+	if err := moveDurable(from, to, nil); !errors.Is(err, errChangedDuringMove) {
+		t.Fatalf("moveDurable = %v, want errChangedDuringMove", err)
+	}
+	if got, err := os.ReadFile(from); err != nil || string(got) != "edited" {
+		t.Errorf("from = %q, %v; want the edit kept", got, err)
+	}
+	if got, _ := os.ReadFile(to); string(got) != "old" {
+		t.Errorf("to = %q", got)
+	}
+}
+
+// The same during activation: the user saves the original while it is
+// being copied into the store. Activation fails, and the rollback keeps
+// the edited file and the copy of the original it had.
+func TestOriginalEditedDuringActivationIsKept(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		copyMoves(t, true)
+		host := sb.hostFile("f", "ORIGINAL")
+		sb.moduleFile("p", "f", "p")
+		afterCopy = func() { must(t, os.WriteFile(host, []byte("EDITED"), 0o644)) }
+		t.Cleanup(func() { afterCopy = nil })
+
+		if err := sb.activate("p"); !errors.Is(err, errChangedDuringMove) {
+			t.Fatalf("activate = %v, want errChangedDuringMove", err)
+		}
+		if got := sb.read("f"); got != "EDITED" {
+			t.Errorf("f = %q, want the edit kept", got)
+		}
+		if got := sb.stored("backups/orig/etc/f"); got != "ORIGINAL" {
+			t.Errorf("backup = %q, want the original kept", got)
+		}
+	})
+}
+
+// A restore that recreated the directory its backup goes into, and failed
+// to make that directory's entry durable, is retried. The directory exists
+// by then, and the retry still syncs its entry before the backup goes.
+func TestRestoreRetrySyncsTheRecreatedDirectory(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.hostFile("foo/rc", "original")
+		sb.moduleFile("p", "foo/rc", "from p")
+		must(t, sb.activate("p"))
+		backup := filepath.Join(sb.s.StateDir, "backups", "orig", "etc", "foo", "rc")
+		foo := filepath.Join(sb.host, "foo")
+		must(t, os.RemoveAll(foo))
+		t.Cleanup(func() { syncParent = syncDir })
+		syncParent = func(path string) error {
+			if path == foo {
+				return errors.New("injected fsync failure")
+			}
+			return syncDir(path)
+		}
+		if err := sb.deactivate("p", false); err == nil || !strings.Contains(err.Error(), "injected") {
+			t.Fatalf("deactivate = %v", err)
+		}
+		if !exists(backup) {
+			t.Fatal("the backup went though its directory was never synced")
+		}
+
+		syncedFirst := false
+		syncParent = func(path string) error {
+			if path == foo {
+				syncedFirst = exists(backup)
+			}
+			return syncDir(path)
+		}
+		must(t, sb.deactivate("p", false))
+		if !syncedFirst {
+			t.Error("the retry removed the backup without syncing the recreated directory's entry")
+		}
+		if got := sb.read("foo/rc"); got != "original" {
+			t.Errorf("foo/rc = %q", got)
+		}
+	})
+}
+
+// An original with the deployment's content, interrupted while it is
+// copied into the store, is the host file that stays: the rollback drops
+// the duplicate copy instead of replacing the original, which would break
+// its hard links.
+func TestInterruptedCopyOfAnOriginalLikeTheDeploymentKeepsIt(t *testing.T) {
+	sb := newSandbox(t, halves[1])
+	copyMoves(t, true)
+	host := sb.hostFile("f", "SAME")
+	link := filepath.Join(sb.host, "f-link")
+	must(t, os.Link(host, link))
+	sb.moduleFile("p", "f", "SAME")
+	before := inode(t, host)
+	syncCopyDir = func(string) error {
+		syncCopyDir = syncDir
+		return errors.New("injected fsync failure")
+	}
+	t.Cleanup(func() { syncCopyDir = syncDir })
+
+	if err := sb.activate("p"); err == nil || strings.Contains(err.Error(), "rollback incomplete") {
+		t.Fatalf("activate = %v", err)
+	}
+	if got := inode(t, host); got != before || inode(t, link) != before {
+		t.Errorf("f is inode %d, f-link %d; want both still %d", got, inode(t, link), before)
+	}
+	if sb.read("f") != "SAME" {
+		t.Errorf("f = %q", sb.read("f"))
+	}
+	sb.assertNoLedgers()
+	if dangling, _ := sb.s.DanglingBackups(); len(dangling) != 0 {
+		t.Errorf("dangling = %v", dangling)
 	}
 }
 

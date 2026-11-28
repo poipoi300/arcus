@@ -300,9 +300,16 @@ func owns(e Entry, loc string) (bool, error) {
 	return false, nil
 }
 
-// renameDurable renames and fsyncs both parent directories.
-func renameDurable(from, to string) error {
-	if err := os.Rename(from, to); err != nil {
+// renameDurable renames, replacing anything at to, and fsyncs both parent
+// directories.
+func renameDurable(from, to string) error { return syncRenamed(from, to, os.Rename(from, to)) }
+
+// moveName is renameDurable that never replaces: it fails with an error
+// wrapping fs.ErrExist if anything is at to, however late it appeared.
+func moveName(from, to string) error { return syncRenamed(from, to, renameNoReplace(from, to)) }
+
+func syncRenamed(from, to string, err error) error {
+	if err != nil {
 		return err
 	}
 	if err := atomicfile.SyncDir(filepath.Dir(to)); err != nil {
@@ -310,6 +317,26 @@ func renameDurable(from, to string) error {
 	}
 	if filepath.Dir(from) != filepath.Dir(to) {
 		return atomicfile.SyncDir(filepath.Dir(from))
+	}
+	return nil
+}
+
+// renameNoReplace renames from to to in one step that fails with EEXIST if
+// anything is at to (RENAME_NOREPLACE). A filesystem without that flag
+// (EINVAL) gets the same guarantee from link(2), which never replaces, and
+// unlink; a directory there is renamed, which can replace no more than an
+// empty directory.
+func renameNoReplace(from, to string) error {
+	err := unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	if errors.Is(err, unix.EINVAL) {
+		if info, lerr := os.Lstat(from); lerr == nil && info.IsDir() {
+			err = unix.Rename(from, to)
+		} else if err = unix.Link(from, to); err == nil {
+			err = unix.Unlink(from)
+		}
+	}
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
 	}
 	return nil
 }
@@ -347,8 +374,10 @@ func symlinkReplace(target, link string) error {
 // has any is not copied, nor are directories and special files
 // (errCannotCopy).
 //
-// A move never replaces a file at to; it fails with an error wrapping
-// fs.ErrExist instead.
+// A move never replaces a file at to, even one that appears while it runs;
+// it fails with an error wrapping fs.ErrExist instead. A copy whose source
+// changes before the source is removed fails with errChangedDuringMove and
+// keeps both, so an edit made meanwhile is never lost.
 //
 // A crash can leave both copies, never neither: the destination only appears
 // by an atomic rename of a fully written, fsynced temp file, and the
@@ -370,14 +399,9 @@ func symlinkReplace(target, link string) error {
 // the backup store doctor reports it as a backup no ledger references; next to
 // a host path it is a harmless stray.
 func moveDurable(from, to string, journal func(copying bool) error) error {
-	if taken, err := statExists(to); err != nil {
-		return fmt.Errorf("moving %q: checking %q: %w", from, to, err)
-	} else if taken {
-		return fmt.Errorf("moving %q: %q %w", from, to, iofs.ErrExist)
-	}
 	err := error(syscall.EXDEV)
 	if !forceExdev || filepath.Dir(from) == filepath.Dir(to) {
-		err = renameDurable(from, to)
+		err = moveName(from, to)
 	}
 	if !errors.Is(err, syscall.EXDEV) {
 		return err
@@ -387,9 +411,10 @@ func moveDurable(from, to string, journal func(copying bool) error) error {
 			return err
 		}
 	}
-	if err := copyDurable(from, to); err != nil {
+	copied, err := copyDurable(from, to)
+	if err != nil {
 		err = fmt.Errorf("copying %q across filesystems: %w", from, err)
-		if journal != nil && !exists(to) {
+		if journal != nil && copied == nil {
 			// No copy appeared: copyDurable removes its temp file. One that
 			// appeared before a later step failed keeps the mark, so the
 			// duplicate is recognised.
@@ -399,6 +424,9 @@ func moveDurable(from, to string, journal func(copying bool) error) error {
 	}
 	if afterCopy != nil {
 		afterCopy()
+	}
+	if now, err := os.Lstat(from); err != nil || !sameFile(copied, now) {
+		return fmt.Errorf("moving %q to %q: %w; both are kept", from, to, errors.Join(errChangedDuringMove, err))
 	}
 	if err := removeDurable(from); err != nil {
 		return err
@@ -412,12 +440,14 @@ func moveDurable(from, to string, journal func(copying bool) error) error {
 // Test seams: forceExdev makes every move between two directories take the
 // copy path, as if they were on different mounts, afterCopy runs between
 // the copy appearing and the source going, where tests crash,
-// syncCopyDir fsyncs the directory a copy appeared in, where tests fail, and
-// syncFS runs syncfs(2) when that directory can't be opened for fsync.
+// syncCopyDir fsyncs the directory a copy appeared in, where tests fail,
+// syncParent fsyncs the directory that holds one a move goes into, and
+// syncFS runs syncfs(2) when a directory can't be opened for fsync.
 var (
 	forceExdev  bool
 	afterCopy   func()
 	syncCopyDir = syncDir
+	syncParent  = syncDir
 	syncFS      = syncfs
 	fstatfs     = syscall.Fstatfs
 )
@@ -480,6 +510,20 @@ func syncfs(fd uintptr) error {
 	}
 }
 
+// errChangedDuringMove is returned when the source of a copying move
+// changed after the copy began, as the user saving a file arcus moves.
+var errChangedDuringMove = errors.New("it changed while it was being copied")
+
+// sameFile reports whether a and b are the same inode in the same state:
+// any write, chmod, chown or replacement in between changes the inode,
+// size, mtime or ctime.
+func sameFile(a, b os.FileInfo) bool {
+	sa, okA := a.Sys().(*syscall.Stat_t)
+	sb, okB := b.Sys().(*syscall.Stat_t)
+	return okA && okB && sa.Dev == sb.Dev && sa.Ino == sb.Ino && sa.Size == sb.Size &&
+		sa.Mtim == sb.Mtim && sa.Ctim == sb.Ctim
+}
+
 // errCannotCopy is returned for what a copy across filesystems can't carry:
 // anything but a regular file or a symlink, or a regular file with extended
 // attributes.
@@ -488,32 +532,33 @@ var errCannotCopy = errors.New("cannot be copied across filesystems")
 // copyDurable writes a copy of from at to, keeping a regular file's content,
 // mode, owner and mtime or recreating a symlink, and fsyncs it. Anything
 // else, and a regular file with extended attributes, is refused. to only ever
-// appears complete.
-func copyDurable(from, to string) error {
+// appears complete, and never over something already there. It returns the
+// state of from that was copied, or nil if no copy appeared at to.
+func copyDurable(from, to string) (os.FileInfo, error) {
 	info, err := os.Lstat(from)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := copyable(from, info); err != nil {
-		return err
+		return nil, err
 	}
 	tmp, err := uniquePath(to+".arcus-tmp", nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		err = copyLink(from, tmp, info)
 	} else {
-		err = copyFile(from, tmp, info)
+		info, err = copyFile(from, tmp)
 	}
 	if err == nil {
-		err = os.Rename(tmp, to)
+		err = renameNoReplace(tmp, to)
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return nil, err
 	}
-	return syncCopyDir(to)
+	return info, syncCopyDir(to)
 }
 
 // copyable returns errCannotCopy for what copyDurable refuses or can't
@@ -641,36 +686,48 @@ func copyLink(from, tmp string, info os.FileInfo) error {
 	return nil
 }
 
-func copyFile(from, tmp string, info os.FileInfo) error {
+// copyFile copies the regular file from to tmp and returns the state of
+// from it copied, refusing one written to while it was read.
+func copyFile(from, tmp string) (os.FileInfo, error) {
 	src, err := os.OpenFile(from, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is no longer a regular file: %w", from, errCannotCopy)
+	}
 	dst, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer dst.Close()
 	if _, err := io.Copy(dst, src); err != nil {
-		return err
+		return nil, err
+	}
+	if after, err := src.Stat(); err != nil || !sameFile(info, after) {
+		return nil, errors.Join(errChangedDuringMove, err)
 	}
 	// Owner before mode: chown clears setuid and setgid.
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		if err := dst.Chown(int(st.Uid), int(st.Gid)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := dst.Chmod(info.Mode()); err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.Chtimes(tmp, info.ModTime(), info.ModTime()); err != nil {
-		return err
+		return nil, err
 	}
 	if err := dst.Sync(); err != nil {
-		return err
+		return nil, err
 	}
-	return dst.Close()
+	return info, dst.Close()
 }
 
 // identical reports whether a and b are the same file or symlink as a copy

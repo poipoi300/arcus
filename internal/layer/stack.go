@@ -241,7 +241,7 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 			}
 		}
 		if e.Backup != "" {
-			if err := moveIn(e.Host, e.Backup, s.journalCopy(l, len(l.Entries)-1)); err != nil {
+			if err := s.moveIn(e.Host, e.Backup, s.journalCopy(l, len(l.Entries)-1)); err != nil {
 				return fmt.Errorf("backing up %q to %q: %w", e.Host, e.Backup, err)
 			}
 			s.crashPoint()
@@ -814,6 +814,34 @@ func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(
 		return st, nil
 	}
 
+	if st.next == nil && e.Backup != "" && e.Copying {
+		// A move across filesystems copies before it removes the source,
+		// so a crash or a failed step can leave both; the ledger marks
+		// that window. Activation was copying the host's file into the
+		// backup: the host still holds it, and nothing was deployed.
+		// Teardown was copying the backup back: the host already holds the
+		// restored original. Either way an identical host file is the real
+		// one and the backup a duplicate to drop, even when the deployment
+		// has the same content, so this comes before owns: removing the host
+		// file instead would drop the original's inode, hard links and all.
+		// Outside the window an identical host file is the user's, perhaps
+		// with an ACL the backup lacks, and the backup must stay.
+		backupExists, err := statExists(e.Backup)
+		if err != nil {
+			return st, fmt.Errorf("inspecting backup %s: %w", e.Backup, err)
+		}
+		if backupExists {
+			same, err := identical(st.loc, e.Backup)
+			if err != nil {
+				return st, fmt.Errorf("comparing %s with its backup %s: %w", st.loc, e.Backup, err)
+			}
+			if same {
+				st.duplicate = true
+				return st, nil
+			}
+		}
+	}
+
 	owned, err := owns(e, st.loc)
 	if err != nil {
 		return st, fmt.Errorf("inspecting %s: %w", st.loc, err)
@@ -843,27 +871,6 @@ func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(
 		if !backupExists {
 			st.finished = true // original already restored by an interrupted run
 			return st, nil
-		}
-		if e.Copying {
-			// A move across filesystems copies before it removes the
-			// source, so a crash can leave both; the ledger marks that
-			// window. Outside it an identical host file is the user's,
-			// perhaps with an ACL the backup lacks, and the backup must
-			// stay. Activation crashed after copying the host's file into
-			// the backup: the host still holds it, and nothing was
-			// deployed. Teardown crashed after copying the backup back: the
-			// host already holds the restored original. Either way the host
-			// has the real file and the backup is a duplicate to drop. (A
-			// deployment identical to the backup was matched by owns above
-			// and is replaced by the backup, which is the same content.)
-			same, err := identical(st.loc, e.Backup)
-			if err != nil {
-				return st, fmt.Errorf("comparing %s with its backup %s: %w", st.loc, e.Backup, err)
-			}
-			if same {
-				st.duplicate = true
-				return st, nil
-			}
 		}
 	}
 
@@ -1078,7 +1085,7 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 			// The directory may be gone, removed by the user along with our
 			// deployment; without it the restore fails and stops the whole
 			// removal.
-			if err := mkdirAllDurable(filepath.Dir(e.Host), s.restoredDirMode()); err != nil {
+			if err := s.mkdirAllDurable(filepath.Dir(e.Host), s.restoredDirMode()); err != nil {
 				return fmt.Errorf("recreating the directory of %q: %w", e.Host, err)
 			}
 			if err := moveDurable(e.Backup, e.Host, s.journalCopy(l, idx)); err != nil {
@@ -1124,7 +1131,7 @@ func (s *Stacker) setAside(host, loc string) (aside, note string, err error) {
 		if aside, err = uniquePath(aside, nil); err != nil {
 			return "", "", err
 		}
-		err = moveIn(loc, aside, nil)
+		err = s.moveIn(loc, aside, nil)
 		if !errors.Is(err, errCannotCopy) {
 			return aside, "", err
 		}
@@ -1134,7 +1141,7 @@ func (s *Stacker) setAside(host, loc string) (aside, note string, err error) {
 	if aside, err = uniquePath(loc+".arcus-foreign", nil); err != nil {
 		return "", "", err
 	}
-	return aside, note, renameDurable(loc, aside)
+	return aside, note, moveName(loc, aside)
 }
 
 // HoldLedger is the ledger that keeps the directories of the layers a
@@ -1549,7 +1556,7 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 				return fmt.Errorf("checking backup %q: %w", e.Backup, err)
 			}
 			if backupExists {
-				if err := moveIn(e.Backup, fresh, nil); err != nil {
+				if err := s.moveIn(e.Backup, fresh, nil); err != nil {
 					return fmt.Errorf("renaming backup %q: %w", e.Backup, err)
 				}
 				s.pruneStore(e.Backup)
