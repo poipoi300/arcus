@@ -301,3 +301,44 @@ func TestAppImageRecords(t *testing.T) {
 		t.Errorf("owned = %v", s.Owned[HomeAppImages])
 	}
 }
+
+// The fork's 0.10 releases recorded each AppImage as an object holding its
+// sha256 and a stamp. Such a state loads, keeping the sum, and saves in
+// this format.
+func TestLoadsAppImageRecordsOfTheStoreFork(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	old := `{
+  "version": 1,
+  "modules": ["desk"],
+  "owned": {"home-appimages": {"desk": ["Applications/a.AppImage", "Applications/b.AppImage"]}},
+  "appimages": {
+    "Applications/a.AppImage": {"sha256": "aa", "self_update": true, "stamp": {"size": 3, "mtime": 1, "ctime": 2, "inode": 4}},
+    "Applications/b.AppImage": "bb"
+  }
+}
+`
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"Applications/a.AppImage": "aa", "Applications/b.AppImage": "bb"}
+	if !maps.Equal(s.AppImages, want) {
+		t.Fatalf("records = %v", s.AppImages)
+	}
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = Load(path); err != nil || !maps.Equal(s.AppImages, want) {
+		t.Fatalf("after save: %v, %v", s.AppImages, err)
+	}
+
+	if err := os.WriteFile(path, []byte(`{"version": 1, "modules": [], "appimages": {"x": {"stamp": {}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Error("a record without a sha256 loaded")
+	}
+}

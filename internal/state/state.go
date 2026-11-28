@@ -68,8 +68,16 @@ func Load(path string) (*State, error) {
 		return nil, fmt.Errorf("reading state: %w", err)
 	}
 
-	var s State
-	if err := json.Unmarshal(data, &s); err != nil {
+	// The shallower AppImages field takes "appimages" from State's.
+	var file struct {
+		State
+		AppImages map[string]json.RawMessage `json:"appimages"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil, fmt.Errorf("parsing state %s: %w", path, err)
+	}
+	s := file.State
+	if err := s.loadAppImages(file.AppImages); err != nil {
 		return nil, fmt.Errorf("parsing state %s: %w", path, err)
 	}
 	if s.Version != Version {
@@ -82,6 +90,30 @@ func Load(path string) (*State, error) {
 		return nil, fmt.Errorf("state %s is inconsistent: %w (run 'arcus doctor')", path, err)
 	}
 	return &s, nil
+}
+
+// loadAppImages fills AppImages from the file's records: each the sha256
+// of the file, or, as the fork's 0.10 releases wrote them in the same state
+// format, an object holding that sha256 beside a stamp and self_update this
+// version doesn't use. Saving writes the sum alone.
+func (s *State) loadAppImages(records map[string]json.RawMessage) error {
+	for path, raw := range records {
+		var sum string
+		if err := json.Unmarshal(raw, &sum); err != nil {
+			var record struct {
+				SHA256 string `json:"sha256"`
+			}
+			if json.Unmarshal(raw, &record) != nil || record.SHA256 == "" {
+				return fmt.Errorf("AppImage record of %s: %w", path, err)
+			}
+			sum = record.SHA256
+		}
+		if s.AppImages == nil {
+			s.AppImages = map[string]string{}
+		}
+		s.AppImages[path] = sum
+	}
+	return nil
 }
 
 // validate rejects state that would make stack arithmetic ambiguous.
