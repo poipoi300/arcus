@@ -32,11 +32,17 @@ type report struct {
 	beforeRepair func()
 	// ctx stops the repairs not yet started when it is cancelled.
 	ctx context.Context
+	// unverified is set when the half's backup store couldn't be read.
+	unverified bool
 }
+
+// problemMark starts every problem line, which is how a root stage's
+// report is counted.
+const problemMark = "  ✗ "
 
 func (r *report) problem(format string, args ...any) {
 	r.issues++
-	fmt.Fprintf(r.w, "  ✗ "+format+"\n", args...)
+	fmt.Fprintf(r.w, problemMark+format+"\n", args...)
 }
 
 // fixable is a problem -fix has a repair for.
@@ -96,6 +102,7 @@ func (a *app) cmdDoctor(args []string) error {
 	var o opts
 	fs := a.flags("doctor", &o, false, false)
 	fs.BoolVar(&o.fix, "fix", false, "apply safe repairs")
+	asRoot := fs.Bool("sudo", false, "check the system half as root, its backup store included")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -129,10 +136,12 @@ func (a *app) cmdDoctor(args []string) error {
 		userLeft = a.auditHalf(uh, io.Discard, false).issues // under the lock held
 	}
 
-	// The system half is checked read-only first; sudo is only asked for
-	// when there is something to repair.
+	// The system half is checked read-only first, without sudo. sudo is
+	// asked for to repair, and to check what only root can read, its backup
+	// store: with -sudo, or with -fix once the first check couldn't.
 	var buf bytes.Buffer
 	sr := a.auditHalf(a.systemHalf(), &buf, true)
+	rootCheck := *asRoot || o.fix && sr.unverified
 	systemLeft, systemFixed, sudoFailed := sr.issues, 0, false
 	if o.fix && sr.repairable > 0 {
 		err := a.begin()
@@ -143,12 +152,25 @@ func (a *app) cmdDoctor(args []string) error {
 			sudoFailed = true
 			fmt.Fprintf(a.stdout, "    → system repairs incomplete: %v\n", err)
 		}
-		var after bytes.Buffer
-		systemLeft = a.auditHalf(a.systemHalf(), &after, true).issues
-		if systemLeft > 0 {
+		after, left, err := a.systemAudit(rootCheck)
+		if err != nil {
+			sudoFailed = true
+			fmt.Fprintf(a.stdout, "    → checking the system half as root failed: %v\n", err)
+		}
+		if systemLeft = left; systemLeft > 0 {
 			fmt.Fprint(a.stdout, strings.Replace(after.String(), "System half:", "System half, what is left:", 1))
 		}
 		systemFixed = max(0, sr.issues-systemLeft)
+	} else if rootCheck {
+		out, n, err := a.rootAudit()
+		if err != nil {
+			sudoFailed = true
+			a.stdout.Write(buf.Bytes())
+			fmt.Fprintf(a.stdout, "    → checking the system half as root failed: %v\n", err)
+		} else {
+			a.stdout.Write(out.Bytes())
+			sr.issues, systemLeft = n, n
+		}
 	} else {
 		a.stdout.Write(buf.Bytes())
 	}
@@ -179,6 +201,35 @@ func (a *app) cmdDoctor(args []string) error {
 		fmt.Fprintf(a.stdout, "\n%d problem(s). 'arcus doctor -fix' applies the safe repairs.\n", issues)
 		return fmt.Errorf("doctor found %d problem(s)", issues)
 	}
+}
+
+// systemAudit checks the system half read-only, as root when asRoot is set
+// and otherwise as this user (falling back to that if sudo fails), and
+// returns the report and its problem count.
+func (a *app) systemAudit(asRoot bool) (*bytes.Buffer, int, error) {
+	var rootErr error
+	if asRoot {
+		out, n, err := a.rootAudit()
+		if err == nil {
+			return out, n, nil
+		}
+		rootErr = err
+	}
+	var buf bytes.Buffer
+	return &buf, a.auditHalf(a.systemHalf(), &buf, true).issues, rootErr
+}
+
+// rootAudit checks the system half read-only as root, through the
+// exec-system doctor stage, and returns its report and problem count. The
+// report is captured to be counted; sudo asks for a password on the
+// terminal, not on standard output.
+func (a *app) rootAudit() (*bytes.Buffer, int, error) {
+	var out bytes.Buffer
+	stdout := a.stdout
+	a.stdout = &out
+	defer func() { a.stdout = stdout }()
+	err := a.sudo([]string{"-doctor", "-audit", "-home", a.paths.Home, "-config", a.paths.Config})
+	return &out, strings.Count(out.String(), "\n"+problemMark), err
 }
 
 // auditHalf checks a half read-only into w, under its shared lock when
@@ -590,7 +641,8 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 	// The system half's store is root-only, while the initial audit runs
 	// without sudo. Report the limitation once and keep any readable findings.
 	if errors.Is(err, layer.ErrStoreUnreadable) {
-		fmt.Fprintf(r.w, "  · %v\n", err)
+		r.unverified = true
+		fmt.Fprintf(r.w, "  · %v ('arcus doctor -sudo' checks it as root)\n", err)
 	} else if err != nil {
 		r.problem("%v", err)
 	}

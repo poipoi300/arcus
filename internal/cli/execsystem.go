@@ -22,7 +22,8 @@ var userNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*\$?$`)
 // execSystem is the root side of arcus. The user's arcus runs it through
 // sudo for one root stage: it recomputes the system half of the plan from
 // the same inputs and refuses unless the stage's steps hash to what the user
-// confirmed. With -doctor it repairs the system half; with -mv it renames a
+// confirmed. With -doctor it repairs the system half, or with -audit only
+// checks it, as root, who can read its backup store; with -mv it renames a
 // module's system layer and records; with -update it replaces its own binary
 // with the release the user's arcus downloaded and verified.
 func (a *app) execSystem(args []string) error {
@@ -38,6 +39,7 @@ func (a *app) execSystem(args []string) error {
 	rebuild := fs.String("rebuild", "", "comma-separated own builds to rebuild")
 	force := fs.Bool("f", false, "move edited files aside")
 	doctor := fs.Bool("doctor", false, "repair the system half")
+	audit := fs.Bool("audit", false, "with -doctor: only check the system half")
 	mv := fs.Bool("mv", false, "rename: <old> <new> <old dir> <new dir>")
 	clean := fs.Bool("clean", false, "run arcus clean")
 	writeMachine := fs.Bool("machine", false, "write the machine module")
@@ -91,6 +93,9 @@ func (a *app) execSystem(args []string) error {
 	defer lock.Release()
 
 	switch {
+	case *doctor && *audit:
+		a.auditHalf(h, a.stdout, false) // under the lock taken above
+		return nil
 	case *doctor:
 		st, err := h.loadState()
 		if err != nil {

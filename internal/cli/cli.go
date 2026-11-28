@@ -29,7 +29,8 @@ const usage = `usage: arcus <command> [flags] [arguments]
   on <name>                turn a module or profile on; record it in the host file
   off [-f] <name>          turn a module or profile off; remove it from the host file
   apply [-f]               make the system match the host file
-  doctor [-fix]            check state, ledgers and deployed files; -fix applies safe repairs
+  doctor [-fix] [-sudo]    check state, ledgers and deployed files; -fix applies safe repairs,
+                           -sudo checks the system half as root
   new [-unlisted] <name>   create a user module; -unlisted lists what no module that's on lists
   rm <name>                delete a user module that is off
   mv <old> <new>           rename a user module

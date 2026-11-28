@@ -655,6 +655,59 @@ func TestDoctorUnreadableBackupStore(t *testing.T) {
 	}
 }
 
+// A backup no ledger names, in the root-only store, is the system half's
+// only problem. doctor without sudo can't see it and says so once;
+// doctor -sudo checks the half as root, read-only, and lists it, and so
+// does doctor -fix, which has nothing to repair but couldn't verify the
+// store.
+func TestDoctorSudoListsARootOnlyDanglingBackup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed as root")
+	}
+	e := newEnv(t)
+	must(t, os.WriteFile(filepath.Join(e.root, "etc", "locale.conf"), []byte("LANG=C\n"), 0o644))
+	e.module("base-cli", "", map[string]string{"system/etc/locale.conf": "LANG=en_US.UTF-8\n"})
+	must(t, e.run("on", "-y", "base-cli"))
+	backups := filepath.Join(e.root, "var", "lib", "arcus", "backups")
+	stray := filepath.Join(backups, "orig", "etc", "stray.conf")
+	must(t, os.WriteFile(stray, []byte("left by a crash"), 0o600))
+	must(t, os.Chmod(backups, 0))
+	t.Cleanup(func() { _ = os.Chmod(backups, 0o700) })
+
+	// The in-process sudo runs as this user; root reads the store.
+	var stages [][]string
+	run := func(args ...string) error {
+		e.out.Reset()
+		a := e.app("")
+		userSudo := a.sudo
+		a.sudo = func(args []string) error {
+			stages = append(stages, args)
+			must(t, os.Chmod(backups, 0o700))
+			defer func() { must(t, os.Chmod(backups, 0)) }()
+			return userSudo(args)
+		}
+		return a.run(args)
+	}
+
+	if err := run("doctor"); err != nil || strings.Contains(e.out.String(), "dangling") || !strings.Contains(e.out.String(), "arcus doctor -sudo") {
+		t.Fatalf("doctor = %v:\n%s", err, e.out.String())
+	}
+	for _, args := range [][]string{{"doctor", "-sudo"}, {"doctor", "-fix"}} {
+		err := run(args...)
+		out := e.out.String()
+		if err == nil || !strings.Contains(out, "dangling backup "+stray) || !strings.Contains(out, "1 problem(s)") {
+			t.Errorf("%v = %v:\n%s", args, err, out)
+		}
+	}
+	if len(stages) != 2 || !slices.Contains(stages[0], "-audit") || !slices.Contains(stages[1], "-audit") {
+		t.Errorf("root stages = %q, want two read-only audits", stages)
+	}
+	must(t, os.Chmod(backups, 0o700))
+	if data, err := os.ReadFile(stray); err != nil || string(data) != "left by a crash" {
+		t.Errorf("the stray changed: %q, %v", data, err)
+	}
+}
+
 func TestDoctor(t *testing.T) {
 	e := newEnv(t)
 	e.wlBase()
