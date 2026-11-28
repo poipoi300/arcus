@@ -204,7 +204,7 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 		}
 
 		// Re-check right before mutating: the host may have changed since planning.
-		if err := s.symlinkProblem(e.Host); err != nil {
+		if err := s.symlinkProblem(e.Host, e.Backup); err != nil {
 			return err
 		}
 		hostExists, err := statExists(e.Host)
@@ -324,13 +324,18 @@ type symlinkHit struct {
 	host string
 }
 
-// parentLink returns the first existing directory between Target and host
-// that is a symlink, or "" if none is. Only ErrNotExist and ENOTDIR count as
-// absent; any other Lstat error is returned so unreadable paths aren't treated
-// as missing.
+// parentLink returns the first existing directory between host's root and
+// host that is a symlink, or "" if none is. The root is the state directory
+// for a path in it, such as a backup in the store, and Target for any other.
+// Only ErrNotExist and ENOTDIR count as absent; any other Lstat error is
+// returned so unreadable paths aren't treated as missing.
 func (s *Stacker) parentLink(host string) (string, error) {
+	root := s.Target
+	if isWithin(host, s.StateDir) {
+		root = s.StateDir
+	}
 	var dirs []string
-	for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
+	for dir := filepath.Dir(host); dir != root && isWithin(dir, root); dir = filepath.Dir(dir) {
 		dirs = append([]string{dir}, dirs...)
 	}
 	for _, dir := range dirs {
@@ -396,19 +401,32 @@ func dedupeStrings(in []string) []string {
 	return out
 }
 
-// symlinkProblem refuses teardown of an entry whose host path lies below a
-// directory that has become a symlink since activation (or cannot be looked
-// up). Everything teardown would look at or change there comes through the
-// link, so nothing about the entry can be trusted.
-func (s *Stacker) symlinkProblem(host string) error {
-	dir, err := s.parentLink(host)
-	if err != nil {
+// linkedParent returns the first of paths (empty ones skipped) that lies
+// below a symlinked directory, with that directory, or a lookup error.
+func (s *Stacker) linkedParent(paths ...string) (symlinkHit, error) {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if dir, err := s.parentLink(path); dir != "" || err != nil {
+			return symlinkHit{dir, path}, err
+		}
+	}
+	return symlinkHit{}, nil
+}
+
+// symlinkProblem refuses to change an entry whose host path or backup lies
+// below a directory that has become a symlink since activation (or cannot
+// be looked up). Everything arcus would look at or change there comes
+// through the link, so nothing about the entry can be trusted. A backup in
+// the store is checked from the state directory down, as the host is from
+// Target down.
+func (s *Stacker) symlinkProblem(paths ...string) error {
+	hit, err := s.linkedParent(paths...)
+	if err != nil || hit.dir == "" {
 		return err
 	}
-	if dir == "" {
-		return nil
-	}
-	return errors.New(formatSymlinkGroups([]symlinkHit{{dir, host}}, teardownSymlinkAdvice)[0])
+	return errors.New(formatSymlinkGroups([]symlinkHit{hit}, teardownSymlinkAdvice)[0])
 }
 
 // SymlinkedParent is symlinkedParent for files arcus puts below Target
@@ -930,8 +948,8 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 	var symlinkHits []symlinkHit
 	var lookupErrs, foreign []string
 	for i, e := range l.Entries {
-		if dir, perr := s.parentLink(e.Host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
+		if hit, perr := s.linkedParent(e.Host, e.Backup); hit.dir != "" {
+			symlinkHits = append(symlinkHits, hit)
 			continue
 		} else if perr != nil {
 			lookupErrs = append(lookupErrs, perr.Error())
@@ -941,6 +959,16 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 		if perr != nil {
 			lookupErrs = append(lookupErrs, perr.Error())
 			continue
+		}
+		if st.next != nil {
+			// Splicing removes or moves aside the upper layer's backup.
+			if hit, perr := s.linkedParent(st.loc); hit.dir != "" {
+				symlinkHits = append(symlinkHits, hit)
+				continue
+			} else if perr != nil {
+				lookupErrs = append(lookupErrs, perr.Error())
+				continue
+			}
 		}
 		if st.next == nil && e.Backup != "" {
 			if _, berr := statExists(e.Backup); berr != nil {
@@ -1031,7 +1059,7 @@ func (s *Stacker) restoreProblem(e Entry, st step) error {
 
 func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool) error {
 	e := l.Entries[idx]
-	if err := s.symlinkProblem(e.Host); err != nil {
+	if err := s.symlinkProblem(e.Host, e.Backup); err != nil {
 		return err
 	}
 	st, err := s.planStep(l, idx, above)
@@ -1040,6 +1068,11 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 	}
 	if st.finished {
 		return nil
+	}
+	if st.next != nil {
+		if err := s.symlinkProblem(st.loc); err != nil {
+			return err
+		}
 	}
 	if st.foreign && !force {
 		return fmt.Errorf("%w: %s changed during teardown", ErrForeign, st.loc)
@@ -1368,8 +1401,8 @@ func (s *Stacker) Rollback(module string) error {
 	var problems []string
 	for i := len(l.Entries) - 1; i >= 0; i-- {
 		// Before planStep, whose view through the link can't be trusted.
-		if dir, perr := s.parentLink(l.Entries[i].Host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, l.Entries[i].Host})
+		if hit, perr := s.linkedParent(l.Entries[i].Host, l.Entries[i].Backup); hit.dir != "" {
+			symlinkHits = append(symlinkHits, hit)
 			continue
 		} else if perr != nil {
 			problems = append(problems, perr.Error())

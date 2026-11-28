@@ -1350,6 +1350,71 @@ func TestDirectoryAtABackupPathIsNotRestored(t *testing.T) {
 	})
 }
 
+// linkStoreDir replaces the store directory rel (below the state directory)
+// with a symlink to a victim directory holding a file named name, and
+// returns a snapshot of the victim.
+func (sb *sandbox) linkStoreDir(rel, name string) (victim string, before map[string]string) {
+	sb.t.Helper()
+	victim = filepath.Join(sb.root, "victim")
+	must(sb.t, os.MkdirAll(victim, 0o755))
+	must(sb.t, os.WriteFile(filepath.Join(victim, name), []byte("victim"), 0o644))
+	dir := filepath.Join(sb.s.StateDir, rel)
+	must(sb.t, os.Rename(dir, dir+".real"))
+	must(sb.t, os.Symlink(victim, dir))
+	return victim, sb.snapDir(victim)
+}
+
+// A directory in the store that became a symlink is refused like a
+// symlinked host directory: teardown, rollback, splicing and renaming
+// never read, move or remove a backup through it.
+func TestNothingIsDoneThroughASymlinkedStoreDirectory(t *testing.T) {
+	t.Run("restore and rollback", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.hostFile("foo", "original")
+			sb.moduleFile("p", "foo", "from p")
+			must(t, sb.activate("p"))
+			victim, before := sb.linkStoreDir("backups/orig/etc", "foo")
+			deployed := sb.snapshot()
+
+			wantSymlinkRefusal(t, sb.deactivate("p", true))
+			wantSymlinkRefusal(t, sb.s.Rollback("p"))
+			assertSame(t, deployed, sb.snapshot())
+			assertSame(t, before, sb.snapDir(victim))
+			sb.wantEntries("p", 1)
+		})
+	})
+	t.Run("splice", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.hostFile("foo", "original")
+			sb.moduleFile("a", "foo", "from a")
+			sb.moduleFile("b", "foo", "from b")
+			must(t, sb.activate("a"))
+			must(t, sb.activate("b"))
+			victim, before := sb.linkStoreDir("backups/a/etc", "foo")
+
+			wantSymlinkRefusal(t, sb.deactivate("a", true))
+			assertSame(t, before, sb.snapDir(victim))
+			sb.wantEntries("a", 1)
+		})
+	})
+	t.Run("rename", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.moduleFile("a", "foo", "from a")
+			sb.moduleFile("b", "foo", "from b")
+			must(t, sb.activate("a"))
+			must(t, sb.activate("b"))
+			victim, before := sb.linkStoreDir("backups/a/etc", "foo")
+
+			oldDir := sb.s.Dirs["a"]
+			wantSymlinkRefusal(t, sb.s.Rename("a", "c", oldDir, filepath.Join(filepath.Dir(oldDir), "c"), sb.stack))
+			assertSame(t, before, sb.snapDir(victim))
+			if exists(filepath.Join(sb.s.StateDir, "backups", "c")) {
+				t.Error("a backup was moved to backups/c")
+			}
+		})
+	})
+}
+
 // The system half's store is root-only, and the user previews that half
 // without sudo. The preview still plans the backup into the store (root
 // picks the free name when it runs) instead of failing on the store's
