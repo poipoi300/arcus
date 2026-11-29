@@ -112,15 +112,17 @@ func (s *Stacker) restoredDirMode() fs.FileMode {
 }
 
 // mkdirAllDurable creates dir and its missing parents, then makes the
-// entry of dir and of every ancestor below the half's root durable (syncChain).
+// entry of dir and of every ancestor below the half's root durable
+// (syncChain). The root of a path in the state directory is "/": the state
+// directory and any of its ancestors (~/.local/state on a new system) may be
+// new, and a retry can't tell which ones an earlier attempt created.
 func (s *Stacker) mkdirAllDurable(dir string, mode fs.FileMode) error {
 	if err := os.MkdirAll(dir, mode); err != nil {
 		return fmt.Errorf("creating %q: %w", dir, err)
 	}
 	root := s.Target
 	if isWithin(dir, s.StateDir) {
-		// The state directory itself may be new.
-		root = filepath.Dir(s.StateDir)
+		root = "/"
 	}
 	return syncChain(dir, root)
 }

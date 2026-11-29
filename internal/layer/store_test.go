@@ -976,6 +976,29 @@ func TestRestoreRetrySyncsTheRecreatedDirectory(t *testing.T) {
 	})
 }
 
+// A move into a state directory whose ancestors are new, as
+// ~/.local/state on a new system, makes the directory that names the
+// topmost new one durable too.
+func TestBackupSyncsANewStateDirectoryAncestor(t *testing.T) {
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		newDir := filepath.Join(sb.root, "new-state-home")
+		sb.s.StateDir = filepath.Join(newDir, "arcus")
+		sb.hostFile("f", "original")
+		sb.moduleFile("p", "f", "new")
+		synced := false
+		syncParent = func(path string) error {
+			synced = synced || path == newDir
+			return syncDir(path)
+		}
+		t.Cleanup(func() { syncParent = syncDir })
+
+		must(t, sb.activate("p"))
+		if !synced {
+			t.Fatalf("the original moved into the store without syncing the directory that names the new %q", newDir)
+		}
+	})
+}
+
 // An original with the deployment's content, interrupted while it is
 // copied into the store, is the host file that stays: the rollback drops
 // the duplicate copy instead of replacing the original, which would break
