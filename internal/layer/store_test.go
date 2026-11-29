@@ -841,28 +841,54 @@ func TestCopyDurableNeverReplaces(t *testing.T) {
 }
 
 // A retag across filesystems copies the backup to its new name. An edit of
-// the backup during the copy stays at the old name, which isn't removed.
+// the backup during the copy, or while the ledger is saved, stays at the old
+// name, which the ledger keeps naming: a retry retags the edit, and teardown
+// then refuses to remove it.
 func TestRetagKeepsABackupEditedDuringTheCopy(t *testing.T) {
-	sb := newSandbox(t, halves[1])
-	sb.moduleFile("a", "f", "A")
-	sb.moduleFile("b", "f", "B")
-	must(t, sb.activate("a"))
-	must(t, sb.activate("b"))
-	lb, err := sb.s.LoadLedger("b")
-	must(t, err)
-	old := lb.Entries[0].Backup
-	copyMoves(t, true)
-	syncCopyDir = func(path string) error {
-		must(t, os.WriteFile(old, []byte("EDITED"), 0o644))
-		return syncDir(path)
-	}
-	t.Cleanup(func() { syncCopyDir = syncDir })
+	for _, during := range []string{"copy", "ledger save"} {
+		t.Run(during, func(t *testing.T) {
+			sb := newSandbox(t, halves[1])
+			sb.moduleFile("a", "f", "A")
+			sb.moduleFile("b", "f", "B")
+			must(t, sb.activate("a"))
+			must(t, sb.activate("b"))
+			lb, err := sb.s.LoadLedger("b")
+			must(t, err)
+			old := lb.Entries[0].Backup
+			copyMoves(t, true)
+			edit := func() { must(t, os.WriteFile(old, []byte("EDITED"), 0o644)) }
+			if during == "copy" {
+				syncCopyDir = func(path string) error { edit(); return syncDir(path) }
+				t.Cleanup(func() { syncCopyDir = syncDir })
+			} else {
+				sb.s.saveHook = func(module string) error {
+					if module == "b" {
+						sb.s.saveHook = nil
+						edit()
+					}
+					return nil
+				}
+			}
 
-	if err := sb.s.Rename("a", "c", sb.s.Dirs["a"], filepath.Join(sb.profDir, "c"), sb.stack); !errors.Is(err, errChangedDuringMove) {
-		t.Fatalf("Rename = %v, want errChangedDuringMove", err)
-	}
-	if data, err := os.ReadFile(old); err != nil || string(data) != "EDITED" {
-		t.Errorf("the edited backup: %q, %v", data, err)
+			rename := func() error {
+				return sb.s.Rename("a", "c", sb.s.Dirs["a"], filepath.Join(sb.profDir, "c"), sb.stack)
+			}
+			if err := rename(); !errors.Is(err, errChangedDuringMove) {
+				t.Fatalf("Rename = %v, want errChangedDuringMove", err)
+			}
+			syncCopyDir = syncDir
+			if data, err := os.ReadFile(old); err != nil || string(data) != "EDITED" {
+				t.Errorf("the edited backup: %q, %v", data, err)
+			}
+			if lb, err = sb.s.LoadLedger("b"); err != nil || lb.Entries[0].Backup != old {
+				t.Fatalf("b records %v (%v), want the edited %s", lb.Entries[0].Backup, err, old)
+			}
+			must(t, rename())
+			sb.stack[0] = "c"
+			if err := sb.deactivate("c", false); !errors.Is(err, ErrForeign) {
+				t.Errorf("deactivate c = %v, want ErrForeign", err)
+			}
+		})
 	}
 }
 

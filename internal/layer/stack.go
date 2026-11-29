@@ -1701,16 +1701,27 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 				return fmt.Errorf("renaming backup %q: %w", e.Backup, err)
 			}
 		}
+		// A copy stands for the backup only while the old name is as it was
+		// copied. An edit before the old name goes keeps the ledger on it
+		// and leaves the copy unreferenced, which doctor lists.
 		old := e.Backup
+		edited := func() error {
+			if copied == nil {
+				return nil
+			}
+			return unchanged(old, r.fresh, copied)
+		}
+		if err := edited(); err != nil {
+			return err
+		}
 		e.Backup = r.fresh
 		if err := s.saveLedger(r.other); err != nil {
 			return err
 		}
 		if backupExists {
-			if copied != nil {
-				if err := unchanged(old, r.fresh, copied); err != nil {
-					return err
-				}
+			if err := edited(); err != nil {
+				e.Backup = old
+				return errors.Join(err, s.saveLedger(r.other))
 			}
 			if err := removeDurable(old); err != nil {
 				return fmt.Errorf("removing the old name %q of backup %q: %w", old, r.fresh, err)
