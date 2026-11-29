@@ -593,7 +593,6 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 	var symlinkHits []symlinkHit
 	var lookupErrs []string
 	var problems []string
-	reserved := map[string]bool{}
 
 	err := walkTree(tree, func(src string, d iofs.DirEntry, err error) error {
 		if err != nil {
@@ -659,12 +658,6 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 			return nil
 		}
 
-		// Reserve this host path and every ancestor below Target so no backup
-		// picked in pass 2 can occupy a path this activation deploys at or under.
-		reserved[host] = true
-		for dir := filepath.Dir(host); dir != s.Target && isWithin(dir, s.Target); dir = filepath.Dir(dir) {
-			reserved[dir] = true
-		}
 		candidates = append(candidates, candidate{entry: e, needBackup: needBackup})
 		return nil
 	})
@@ -676,95 +669,39 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 		return nil, fmt.Errorf("pre-flight failed for %q, nothing was changed:\n  %s", module, strings.Join(all, "\n  "))
 	}
 
-	// Pass 2: assign backup names avoiding planned hosts/ancestors, backups
-	// already referenced by ledgers on disk, and backups chosen earlier in this
-	// pass.
-	t := taken{paths: reserved, files: map[string]bool{}}
+	// Pass 2: pick backup names (picker), which avoid the paths this
+	// activation deploys too. A backup goes to the store unless the store
+	// can't take it there, or is on another filesystem and a copy would
+	// strip the file or can't read it.
+	plan := make([]Entry, len(candidates))
+	var pk *picker
 	if slices.ContainsFunc(candidates, func(c candidate) bool { return c.needBackup }) {
-		if err := s.takeRecorded(t, false); err != nil {
+		if pk, err = s.newPicker(unprivSystemPreview); err != nil {
 			return nil, err
 		}
+		for _, c := range candidates {
+			pk.reserve(c.entry.Host)
+		}
 	}
-
-	// A backup goes to the store unless storeOr keeps it beside the host,
-	// a reserved backup is a file where it needs a directory, or the store
-	// is on another filesystem and a copy would strip the file or can't
-	// read it.
-	plan := make([]Entry, len(candidates))
 	for i, c := range candidates {
 		e := c.entry
 		if c.needBackup {
 			tag := ownerTag(e.Host, below)
-			sidecar := e.Host + "." + tag
-			base := s.storeOr(s.backupPath(e.Host, tag), sidecar)
-			merr := movable(e.Host, existingDir(filepath.Dir(base)), filepath.Dir(e.Host))
-			if unprivSystemPreview && errors.Is(merr, iofs.ErrPermission) {
-				merr = nil // root can read what this preview can't
+			store := pk.inStore(s.backupPath(e.Host, tag))
+			if store != "" {
+				// Root can read what this preview can't.
+				merr := movable(e.Host, existingDir(filepath.Dir(store)), filepath.Dir(e.Host))
+				if merr != nil && !(unprivSystemPreview && errors.Is(merr, iofs.ErrPermission)) {
+					store = ""
+				}
 			}
-			if base != sidecar && (dirIsFile(base, t.files) || merr != nil) {
-				base = sidecar
-			}
-			backup, err := uniquePath(base, reserved)
-			if unprivSystemPreview && errors.Is(err, iofs.ErrPermission) {
-				// The store is root-only; root picks the free name when it
-				// runs, and the preview shows only where the backup goes.
-				backup, err = base, nil
-			}
-			if err != nil {
+			if e.Backup, err = pk.take(cmp.Or(store, e.Host+"."+tag)); err != nil {
 				return nil, err
 			}
-			e.Backup = backup
-			t.file(backup)
 		}
 		plan[i] = e
 	}
 	return plan, nil
-}
-
-// taken holds the paths a pass that picks backup names avoids: every one in
-// paths, and the files among them also in files. A backup is reserved as a
-// file, which no later backup may need as a directory, and its directories
-// as directories, which no later backup may take as its name: a backup
-// missing from disk would otherwise come back as a directory holding
-// another's.
-type taken struct{ paths, files map[string]bool }
-
-func (t taken) file(path string) {
-	t.files[path] = true
-	t.paths[path] = true
-	for dir := filepath.Dir(path); !t.paths[dir] && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-		t.paths[dir] = true
-	}
-}
-
-// takeRecorded reserves in t the backup every ledger on disk records, on
-// disk or not, and with hosts set its host too.
-func (s *Stacker) takeRecorded(t taken, hosts bool) error {
-	names, err := s.ListLedgers()
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		if name == HoldLedger {
-			continue
-		}
-		l, err := s.LoadLedger(name)
-		if err != nil {
-			return err
-		}
-		if l == nil {
-			continue
-		}
-		for _, e := range l.Entries {
-			if e.Backup != "" {
-				t.file(e.Backup)
-			}
-			if hosts {
-				t.file(e.Host)
-			}
-		}
-	}
-	return nil
 }
 
 // dirIsFile reports whether a directory path needs is one of files.
@@ -1230,20 +1167,25 @@ func (s *Stacker) fileAsParent(host string) (string, error) {
 
 // setAside moves loc, an edit of host's deployment, to the store's foreign/
 // and returns where it went, with a note when it is kept as
-// <path>.arcus-foreign instead: when a file in the store blocks the way
-// (storeOr), or when it can't be copied to the state directory's filesystem
-// (a directory, a special file, or a file with extended attributes). That
-// path is beside loc, or beside the host when loc is an upper layer's backup
-// in the store: a file left there would be one no ledger names.
+// <path>.arcus-foreign instead: when the store can't take it there
+// (picker.inStore), or when it can't be copied to the state directory's
+// filesystem (a directory, a special file, or a file with extended
+// attributes). That path is beside loc, or beside the host when loc is an
+// upper layer's backup in the store: a file left there would be one no
+// ledger names.
 func (s *Stacker) setAside(host, loc string) (aside, note string, err error) {
 	beside, where := loc, "so it stays here"
 	if s.BackupTag(loc) != "" {
 		beside, where = host, "so it is kept beside the host"
 	}
-	if aside = s.storeOr(s.storePath(s.foreignDir(), host), ""); aside == "" {
+	pk, err := s.newPicker(false)
+	if err != nil {
+		return "", "", err
+	}
+	if aside = pk.inStore(s.storePath(s.foreignDir(), host)); aside == "" {
 		note = " (the store holds a file where its directory would go, " + where + ")"
 	} else {
-		if aside, err = uniquePath(aside, nil); err != nil {
+		if aside, err = pk.take(aside); err != nil {
 			return "", "", err
 		}
 		err = s.moveIn(loc, aside, nil)
@@ -1253,7 +1195,7 @@ func (s *Stacker) setAside(host, loc string) (aside, note string, err error) {
 		s.pruneStore(aside)
 		note = " (it can't be copied to another filesystem, " + where + ")"
 	}
-	if aside, err = uniquePath(beside+".arcus-foreign", nil); err != nil {
+	if aside, err = pk.take(beside + ".arcus-foreign"); err != nil {
 		return "", "", err
 	}
 	return aside, note, s.moveIn(loc, aside, nil)
@@ -1630,14 +1572,12 @@ func (s *Stacker) checkRename(oldName, newName string, activeStack []string) (*r
 	return p, nil
 }
 
-// planRetags picks the new path of every backup in the stack named after
-// oldName (taggedBy), in the same form: in the store for newName, unless
-// storeOr keeps it beside the host or a path picked before it is a file
-// where it needs a directory, or beside the host. It avoids every Host and
-// Backup a ledger records, on disk or not, and the paths picked before it.
+// planRetags picks (picker) the new path of every backup in the stack named
+// after oldName (taggedBy), in the same form: in the store for newName,
+// unless the store can't take it there, or beside the host.
 func (s *Stacker) planRetags(p *renamePlan, oldName, newName string) error {
-	t := taken{paths: map[string]bool{}, files: map[string]bool{}}
-	if err := s.takeRecorded(t, true); err != nil {
+	pk, err := s.newPicker(false)
+	if err != nil {
 		return err
 	}
 	for _, other := range p.stack {
@@ -1650,15 +1590,12 @@ func (s *Stacker) planRetags(p *renamePlan, oldName, newName string) error {
 			}
 			base := e.Host + "." + newName
 			if s.BackupTag(e.Backup) != "" {
-				if store := s.storeOr(s.backupPath(e.Host, newName), base); !dirIsFile(store, t.files) {
-					base = store
-				}
+				base = cmp.Or(pk.inStore(s.backupPath(e.Host, newName)), base)
 			}
-			fresh, err := uniquePath(base, t.paths)
+			fresh, err := pk.take(base)
 			if err != nil {
 				return err
 			}
-			t.file(fresh)
 			p.retags = append(p.retags, retag{other, i, fresh})
 		}
 	}

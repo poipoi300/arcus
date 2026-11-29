@@ -1987,6 +1987,25 @@ func TestRetagPlansEveryPathOnce(t *testing.T) {
 			t.Errorf("f = %q, want a's file back", got)
 		}
 	})
+	t.Run("a sidecar below another layer's missing host file", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
+		sb.moduleFile("d", "sub", "D")
+		must(t, sb.activate("d"))
+		must(t, os.Remove(filepath.Join(sb.host, "sub")))
+		for _, m := range []string{"a", "b"} {
+			sb.moduleFile(m, "sub/rc", m)
+			must(t, sb.activate(m))
+		}
+		must(t, os.RemoveAll(filepath.Join(sb.host, "sub")))
+		block(sb, "c")
+
+		if err := rename(sb); err == nil {
+			t.Error("rename kept a backup below d's host file")
+		}
+		if _, err := os.Lstat(filepath.Join(sb.host, "sub")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("d's host path: %v, want it left missing", err)
+		}
+	})
 	t.Run("a directory a path picked earlier takes", func(t *testing.T) {
 		sb := newSandbox(t, halves[1])
 		for _, m := range []string{"a", "b"} {
@@ -2002,6 +2021,57 @@ func TestRetagPlansEveryPathOnce(t *testing.T) {
 		wantSymlinkRefusal(t, rename(sb))
 		assertSame(t, before, sb.snapDir(outside))
 	})
+}
+
+// No path arcus picks for a file it keeps is another ledger's host path,
+// there or not. An activation's backup, or an edit set aside, kept beside
+// the host there would be a file with that ledger's deployment content,
+// which its teardown removes. Each case keeps the file beside the host:
+// the store is blocked, or across filesystems it can't take the file's
+// extended attributes.
+func TestKeptFilesAvoidRecordedHostPaths(t *testing.T) {
+	asideFrom := func(t *testing.T, sb *sandbox, host, store string, crossFS bool) {
+		if crossFS {
+			copyMoves(t, true)
+			setXattr(t, host)
+			return
+		}
+		must(t, os.MkdirAll(filepath.Join(sb.s.StateDir, filepath.Dir(store)), 0o700))
+		must(t, os.WriteFile(filepath.Join(sb.s.StateDir, store), []byte("in the way"), 0o600))
+	}
+	for _, crossFS := range []bool{false, true} {
+		how := map[bool]string{false: "store blocked", true: "across filesystems"}[crossFS]
+		t.Run("backup, "+how, func(t *testing.T) {
+			sb := newSandbox(t, halves[1])
+			host := sb.hostFile("f", "PRECIOUS")
+			sb.moduleFile("d", "f.orig", "PRECIOUS")
+			sb.moduleFile("p", "f", "P")
+			must(t, sb.activate("d"))
+			must(t, os.Remove(filepath.Join(sb.host, "f.orig")))
+			asideFrom(t, sb, host, "backups/orig", crossFS)
+			must(t, sb.activate("p"))
+			must(t, sb.deactivate("d", false))
+			must(t, sb.deactivate("p", false))
+			if got := sb.read("f"); got != "PRECIOUS" {
+				t.Errorf("f = %q, want the original back", got)
+			}
+		})
+		t.Run("set aside, "+how, func(t *testing.T) {
+			sb := newSandbox(t, halves[1])
+			sb.moduleFile("d", "f.arcus-foreign", "EDIT")
+			sb.moduleFile("p", "f", "P")
+			must(t, sb.activate("d"))
+			must(t, sb.activate("p"))
+			must(t, os.Remove(filepath.Join(sb.host, "f.arcus-foreign")))
+			host := sb.hostFile("f", "EDIT")
+			asideFrom(t, sb, host, "foreign", crossFS)
+			must(t, sb.deactivate("p", true))
+			must(t, sb.deactivate("d", false))
+			if got := sb.read("f.arcus-foreign.1"); got != "EDIT" {
+				t.Errorf("f.arcus-foreign.1 = %q, want the edit", got)
+			}
+		})
+	}
 }
 
 // A search-only directory above the target and the state directory, such

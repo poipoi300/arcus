@@ -30,19 +30,79 @@ func (s *Stacker) storePath(dir, host string) string {
 	return filepath.Join(dir, strings.TrimLeft(s.relTarget(host), string(filepath.Separator)))
 }
 
-// storeOr returns path, a destination in the store, or sidecar when an
-// existing directory on its way below the state directory is not a real
-// directory: a file arcus kept there earlier where a directory would now
-// go, or a symlink. Creating path's directories would fail there, or follow
-// the symlink out of the store, so the file stays next to the host instead,
-// as older versions kept it.
-func (s *Stacker) storeOr(path, sidecar string) string {
-	for dir := filepath.Dir(path); dir != s.StateDir && isWithin(dir, s.StateDir); dir = filepath.Dir(dir) {
-		if info, err := os.Lstat(dir); err == nil && !info.IsDir() {
-			return sidecar
+// picker picks the path of every file arcus keeps: a backup, in the store
+// or beside its host, its new name in a rename, and an edit set aside. It
+// avoids every Host and Backup a ledger on disk records, there or not, and
+// every path it picked before, as files, and their directories as
+// directories: a missing recorded file would otherwise come back as an
+// unrelated file, or a directory holding one, that its ledger's teardown
+// removes or refuses. preview is set for a non-root preview of the system
+// half, which can't look names up in the root-only store; root picks them.
+type picker struct {
+	s            *Stacker
+	paths, files map[string]bool
+	preview      bool
+}
+
+func (s *Stacker) newPicker(preview bool) (*picker, error) {
+	pk := &picker{s: s, paths: map[string]bool{}, files: map[string]bool{}, preview: preview}
+	names, err := s.ListLedgers()
+	for _, name := range names {
+		var l *Ledger
+		if l, err = s.LoadLedger(name); err != nil {
+			break
+		} else if l == nil {
+			continue
+		}
+		for _, e := range l.Entries {
+			pk.reserve(e.Host)
+			if e.Backup != "" {
+				pk.reserve(e.Backup)
+			}
 		}
 	}
-	return path
+	return pk, err
+}
+
+// reserve takes path as a file and its directories as directories.
+func (pk *picker) reserve(path string) {
+	pk.files[path] = true
+	pk.paths[path] = true
+	for dir := filepath.Dir(path); !pk.paths[dir] && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		pk.paths[dir] = true
+	}
+}
+
+// inStore returns store, a path in the state directory, or "" when a file
+// stays beside its host instead, as older versions kept it: a directory on
+// its way is a path taken as a file, or something else that exists, a file
+// arcus kept there earlier or a symlink, which creating it would fail on or
+// follow out of the store.
+func (pk *picker) inStore(store string) string {
+	for dir := filepath.Dir(store); dir != pk.s.StateDir && isWithin(dir, pk.s.StateDir); dir = filepath.Dir(dir) {
+		if info, err := os.Lstat(dir); pk.files[dir] || err == nil && !info.IsDir() {
+			return ""
+		}
+	}
+	return store
+}
+
+// take picks and reserves the first free path at base: base itself or
+// base.N. A base below a path taken as a file is refused, since no suffix
+// avoids it.
+func (pk *picker) take(base string) (string, error) {
+	if dirIsFile(base, pk.files) {
+		return "", fmt.Errorf("cannot keep a file at %s: a directory on its way is a file a ledger records", base)
+	}
+	path, err := uniquePath(base, pk.paths)
+	if pk.preview && errors.Is(err, fs.ErrPermission) {
+		path, err = base, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	pk.reserve(path)
+	return path, nil
 }
 
 // backupPath is where the file displaced from host is kept for tag: "orig"
