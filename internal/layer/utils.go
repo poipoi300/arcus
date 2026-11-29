@@ -467,6 +467,20 @@ func unchanged(from, to string, copied os.FileInfo) error {
 	return nil
 }
 
+// stillLinked returns errChangedDuringMove, both names being kept, unless
+// from and to are still one file, as linking from to to left them. An edit
+// in place is shared through the inode; a replacement of either name is not.
+func stillLinked(from, to string) error {
+	a, err := os.Lstat(from)
+	if err == nil {
+		var b os.FileInfo
+		if b, err = os.Lstat(to); err == nil && os.SameFile(a, b) {
+			return nil
+		}
+	}
+	return fmt.Errorf("linking %q to %q: %w; both are kept", from, to, errors.Join(errChangedDuringMove, err))
+}
+
 // nameFits returns an error wrapping ENAMETOOLONG if the last element of
 // path is longer than its filesystem allows, which looking path up can't
 // tell while its directory is yet to be created.

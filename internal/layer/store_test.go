@@ -840,12 +840,13 @@ func TestCopyDurableNeverReplaces(t *testing.T) {
 	}
 }
 
-// A retag across filesystems copies the backup to its new name. An edit of
-// the backup during the copy, or while the ledger is saved, stays at the old
-// name, which the ledger keeps naming: a retry retags the edit, and teardown
-// then refuses to remove it.
-func TestRetagKeepsABackupEditedDuringTheCopy(t *testing.T) {
-	for _, during := range []string{"copy", "ledger save"} {
+// A retag copies the backup to its new name across filesystems and links it
+// on one. An edit of the backup during the copy or while the ledger is
+// saved, or a replacement of a link while the ledger is saved (an editor's
+// atomic save), stays at the old name, which the ledger keeps naming: a
+// retry retags the edit, and teardown then refuses to remove it.
+func TestRetagKeepsABackupEditedDuringTheRetag(t *testing.T) {
+	for _, during := range []string{"copy", "ledger save", "ledger save, linked"} {
 		t.Run(during, func(t *testing.T) {
 			sb := newSandbox(t, halves[1])
 			sb.moduleFile("a", "f", "A")
@@ -855,8 +856,15 @@ func TestRetagKeepsABackupEditedDuringTheCopy(t *testing.T) {
 			lb, err := sb.s.LoadLedger("b")
 			must(t, err)
 			old := lb.Entries[0].Backup
-			copyMoves(t, true)
+			linked := during == "ledger save, linked"
+			copyMoves(t, !linked)
 			edit := func() { must(t, os.WriteFile(old, []byte("EDITED"), 0o644)) }
+			if linked {
+				edit = func() {
+					must(t, os.WriteFile(old+".tmp", []byte("EDITED"), 0o644))
+					must(t, os.Rename(old+".tmp", old))
+				}
+			}
 			if during == "copy" {
 				syncCopyDir = func(path string) error { edit(); return syncDir(path) }
 				t.Cleanup(func() { syncCopyDir = syncDir })
