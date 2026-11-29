@@ -136,11 +136,12 @@ func (a *app) cmdDoctor(args []string) error {
 	// The system half is checked read-only first, without sudo. sudo is
 	// asked for once, for the root stage: to repair, or to check what only
 	// root can read, its backup store (with -sudo, or with -fix once the
-	// first check couldn't). Its report replaces this one.
+	// first check couldn't). Its report replaces this one. With -fix -sudo
+	// it repairs: root may find what this check couldn't read.
 	var buf bytes.Buffer
 	sr := a.auditHalf(a.systemHalf(), &buf, true)
 	sys := tally{issues: sr.issues, left: sr.issues}
-	repair := o.fix && sr.repairable > 0
+	repair := o.fix && (sr.repairable > 0 || *asRoot)
 	var sudoErr error
 	if repair || *asRoot || o.fix && sr.unverified {
 		if repair {

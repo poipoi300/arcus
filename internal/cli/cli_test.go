@@ -708,6 +708,43 @@ func TestDoctorSudoListsARootOnlyDanglingBackup(t *testing.T) {
 	}
 }
 
+// doctor -fix -sudo repairs the system half as root, even when nothing
+// looked repairable without root: here a root-only ledger directory hides an
+// orphan ledger from the unprivileged check.
+func TestDoctorFixSudoRepairsWhatOnlyRootSees(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed as root")
+	}
+	e := newEnv(t)
+	must(t, os.MkdirAll(filepath.Dir(e.hostPath()), 0o755))
+	must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
+	dir := e.module("orphan", "", map[string]string{"system/etc/orphan.conf": "x\n"})
+	sysState := filepath.Join(e.root, "var", "lib", "arcus")
+	must(t, layer.NewSystem(e.root, sysState, map[string]string{"orphan": dir}).Activate(context.Background(), "orphan", nil))
+	ledgers := filepath.Join(sysState, "ledger")
+	must(t, os.Chmod(ledgers, 0))
+	t.Cleanup(func() { _ = os.Chmod(ledgers, 0o755) })
+
+	// The in-process sudo runs as this user; root reads the ledgers.
+	e.out.Reset()
+	a := e.app("")
+	userSudo := a.sudo
+	var stages [][]string
+	a.sudo = func(args []string) error {
+		stages = append(stages, args)
+		must(t, os.Chmod(ledgers, 0o755))
+		defer func() { must(t, os.Chmod(ledgers, 0)) }()
+		return userSudo(args)
+	}
+	err := a.run([]string{"doctor", "-fix", "-sudo"})
+	if out := e.out.String(); err != nil || !strings.Contains(out, "1 problem(s), 1 fixed.") {
+		t.Fatalf("doctor -fix -sudo = %v (root stages %q):\n%s", err, stages, out)
+	}
+	if len(stages) != 1 || slices.Contains(stages[0], "-audit") {
+		t.Errorf("root stages = %q, want one repair", stages)
+	}
+}
+
 // The home half's store is the user's own. Unreadable, it is a problem
 // every doctor reports and fails on, as 'off' refuses, never one left to
 // sudo.
