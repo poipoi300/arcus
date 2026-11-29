@@ -1573,11 +1573,15 @@ func (s *Stacker) checkRename(oldName, newName string, activeStack []string) (*r
 		}
 		return hit.dir != "" || check(err)
 	}
+	tempFits := func(dest string) error {
+		_, err := tempPath(dest)
+		return err
+	}
 	fresh := map[string]string{}
 	for _, r := range p.retags {
 		e := r.other.Entries[r.i]
 		fresh[e.Backup] = r.fresh
-		if linked(e.Backup) {
+		if linked(e.Backup) || check(nameFits(r.fresh)) {
 			continue
 		}
 		info, err := os.Lstat(e.Backup)
@@ -1594,11 +1598,11 @@ func (s *Stacker) checkRename(oldName, newName string, activeStack []string) (*r
 		// The backup gains its new name in fresh's directory, which may
 		// be beside the host when the store can't take it, before it
 		// leaves its own. Across mounts it is copied, through a temp name.
-		if linked(r.fresh) || check(verifyRenameDir(e.Backup)) || check(verifyRenameDir(r.fresh)) || check(nameFits(r.fresh)) {
+		if linked(r.fresh) || check(verifyRenameDir(e.Backup)) || check(verifyRenameDir(r.fresh)) {
 			continue
 		}
 		if cross, err := crossMount(filepath.Dir(e.Backup), existingDir(filepath.Dir(r.fresh))); !check(err) && cross {
-			check(nameFits(r.fresh + ".arcus-tmp"))
+			check(tempFits(r.fresh))
 			if err := copyable(e.Backup, info); err != nil {
 				check(fmt.Errorf("cannot move %s to %s: %w", e.Backup, r.fresh, err))
 			}
@@ -1616,7 +1620,7 @@ func (s *Stacker) checkRename(oldName, newName string, activeStack []string) (*r
 		// backup is retagged to if it is one.
 		loc := cmp.Or(fresh[st.loc], st.loc)
 		if !linked(loc) && !check(verifyRenameDir(loc)) {
-			check(nameFits(loc + ".arcus-tmp"))
+			check(tempFits(loc))
 		}
 	}
 	if len(symlinkHits) > 0 || len(lookupErrs) > 0 {

@@ -1677,8 +1677,10 @@ func TestAuditOfAnInterruptedCopyWithAnUnreadableStore(t *testing.T) {
 // Retagging comes before relinking, so a lower layer's link is relinked at
 // its backup's new name. CheckRename makes sure the temp name beside it
 // fits NAME_MAX there too, where the new tag is longer than the old, even
-// in a directory yet to be created. A retag by hard link uses no temp name,
-// and none is checked.
+// in a directory yet to be created, and that the names a rename writes are
+// the ones it checked: the next free temp name when one is taken, and the
+// new name of a backup that is gone. A retag by hard link uses no temp
+// name, and none is checked.
 func TestRenameChecksTheRelinkAtTheNewBackupName(t *testing.T) {
 	wantTooLong := func(t *testing.T, err error) {
 		t.Helper()
@@ -1706,6 +1708,41 @@ func TestRenameChecksTheRelinkAtTheNewBackupName(t *testing.T) {
 		must(t, os.WriteFile(filepath.Join(sb.s.StateDir, "backups", "abcdefg"), []byte("in the way"), 0o600))
 		must(t, os.RemoveAll(filepath.Join(sb.host, "sub")))
 		wantTooLong(t, sb.s.CheckRename("a", "abcdefg", sb.stack))
+	})
+	// 243 bytes: ".c.arcus-tmp" fits (255), the next free ".c.arcus-tmp.1" doesn't.
+	takenTemp := func(t *testing.T, sb *sandbox, newName string) {
+		file := strings.Repeat("x", 253-len(newName)-len(".arcus-tmp"))
+		for _, m := range []string{"a", "b"} {
+			sb.moduleFile(m, file, m)
+			must(t, sb.activate(m))
+		}
+		must(t, os.WriteFile(filepath.Join(sb.s.StateDir, "backups", newName), []byte("in the way"), 0o600))
+		must(t, os.WriteFile(filepath.Join(sb.host, file+"."+newName+".arcus-tmp"), []byte("stray"), 0o600))
+		wantTooLong(t, sb.s.CheckRename("a", newName, sb.stack))
+	}
+	t.Run("relink with its temp name taken", func(t *testing.T) {
+		takenTemp(t, newSandbox(t, halves[0]), "c")
+	})
+	t.Run("copy with its temp name taken", func(t *testing.T) {
+		copyMoves(t, true)
+		takenTemp(t, newSandbox(t, halves[1]), "longmodulename")
+	})
+	// A backup that is gone only changes in the ledger, which must still
+	// name a path teardown can look up, here beside a host directory the
+	// user removed too.
+	t.Run("a missing backup", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
+		file, newName := strings.Repeat("x", 235), strings.Repeat("c", 21)
+		for _, m := range []string{"a", "b"} {
+			sb.moduleFile(m, "sub/"+file, m)
+			must(t, sb.activate(m))
+		}
+		lb, err := sb.s.LoadLedger("b")
+		must(t, err)
+		must(t, os.Remove(lb.Entries[0].Backup))
+		must(t, os.RemoveAll(filepath.Join(sb.host, "sub")))
+		must(t, os.WriteFile(filepath.Join(sb.s.StateDir, "backups", newName), []byte("in the way"), 0o600))
+		wantTooLong(t, sb.s.CheckRename("a", newName, sb.stack))
 	})
 	t.Run("hard link only", func(t *testing.T) {
 		sb := newSandbox(t, halves[1])

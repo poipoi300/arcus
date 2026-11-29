@@ -336,9 +336,22 @@ func removeDurable(path string) error {
 	return atomicfile.SyncDir(filepath.Dir(path))
 }
 
+// tempPath picks the free temp name beside dest that a copy or a link is
+// written to before it takes dest's place, "<dest>.arcus-tmp" or the next
+// free one. It fails with ENAMETOOLONG if the name it picks is too long,
+// even in a directory yet to be created, so CheckRename can check the name
+// a rename will use.
+func tempPath(dest string) (string, error) {
+	tmp, err := uniquePath(dest+".arcus-tmp", nil)
+	if err != nil {
+		return "", err
+	}
+	return tmp, nameFits(tmp)
+}
+
 // symlinkReplace points link at target, atomically replacing anything at link.
 func symlinkReplace(target, link string) error {
-	tmp, err := uniquePath(link+".arcus-tmp", nil)
+	tmp, err := tempPath(link)
 	if err != nil {
 		return err
 	}
@@ -497,7 +510,7 @@ func copyDurable(from, to string) (os.FileInfo, error) {
 	if err := copyable(from, info); err != nil {
 		return nil, err
 	}
-	tmp, err := uniquePath(to+".arcus-tmp", nil)
+	tmp, err := tempPath(to)
 	if err != nil {
 		return nil, err
 	}
