@@ -229,6 +229,7 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 			return err
 		}
 		l.CreatedDirs = append(l.CreatedDirs, created...)
+		e.BackingUp = e.Backup != ""
 		l.Entries = append(l.Entries, e)
 		if err := s.saveLedger(l); err != nil {
 			return err
@@ -240,9 +241,14 @@ func (s *Stacker) Activate(ctx context.Context, module string, activeStack []str
 				return fmt.Errorf("creating parent directories for %q: %w", e.Host, err)
 			}
 		}
-		if e.Backup != "" {
-			if err := s.moveIn(e.Host, e.Backup, s.journalCopy(l, len(l.Entries)-1)); err != nil {
+		if i := len(l.Entries) - 1; e.Backup != "" {
+			if err := s.moveIn(e.Host, e.Backup, s.journalCopy(l, i)); err != nil {
 				return fmt.Errorf("backing up %q to %q: %w", e.Host, e.Backup, err)
+			}
+			s.crashPoint()
+			l.Entries[i].BackingUp = false
+			if err := s.saveLedger(l); err != nil {
+				return err
 			}
 			s.crashPoint()
 		}
@@ -844,7 +850,11 @@ func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(
 		return st, nil
 	}
 
-	if st.next == nil && e.Backup != "" && e.Copying {
+	// What the ledger records about the move between the host and the
+	// backup decides whether the host file can be the deployment, never
+	// its content alone.
+	moving := st.next == nil && e.Backup != "" && (e.Copying || e.BackingUp)
+	if moving && e.Copying {
 		// A move across filesystems copies before it removes the source,
 		// so a crash or a failed step can leave both; the ledger marks
 		// that window. Activation was copying the host's file into the
@@ -871,10 +881,22 @@ func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(
 			}
 		}
 	}
+	if moving && e.BackingUp {
+		// The host's file never left, or something new took its place:
+		// either way it stays, and so does whatever is at the backup path,
+		// which may not be the original. (One that did leave the host is
+		// at the backup path and comes back like any backup: loc is gone.)
+		st.finished = true
+		return st, nil
+	}
 
-	owned, err := owns(e, st.loc)
-	if err != nil {
-		return st, fmt.Errorf("inspecting %s: %w", st.loc, err)
+	owned := false
+	if !moving {
+		// While a copy runs, the deployment is gone or not there yet.
+		owned, err = owns(e, st.loc)
+		if err != nil {
+			return st, fmt.Errorf("inspecting %s: %w", st.loc, err)
+		}
 	}
 	if owned {
 		// A copy whose recorded backup never got created is

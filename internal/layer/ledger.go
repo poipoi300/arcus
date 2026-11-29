@@ -42,6 +42,12 @@ const (
 // Copying is set while a move between Host and Backup, in either direction,
 // copies across filesystems: a crash or failure in that window can leave the
 // file at both, and only then is an identical pair a duplicate to drop.
+// Neither direction has a deployment at the host meanwhile.
+//
+// BackingUp is set from when activation records an entry with a Backup
+// until the host's file is there. The deployment comes only after, so
+// while it is set, whatever is at the host is not arcus's, however much it
+// looks like the deployment.
 type Entry struct {
 	Host   string `json:"host"`
 	Src    string `json:"src"`
@@ -52,7 +58,8 @@ type Entry struct {
 	GID    int    `json:"gid,omitempty"`
 	Backup string `json:"backup,omitempty"`
 
-	Copying bool `json:"copying,omitempty"`
+	Copying   bool `json:"copying,omitempty"`
+	BackingUp bool `json:"backing_up,omitempty"`
 }
 
 // LedgerVersion is the ledger file format. LoadLedger refuses any other.

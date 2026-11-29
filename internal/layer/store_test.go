@@ -1,6 +1,7 @@
 package layer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -294,6 +295,115 @@ func TestInterruptedCopyMoveConverges(t *testing.T) {
 			t.Errorf("dangling after convergence: %v", dangling)
 		}
 	})
+}
+
+// A ledger by an earlier version (f2098cd, 0.10) has no backing_up mark. One
+// that an activation left mid-copy still rolls back by its copying mark: a
+// host file identical to the copy is the original, and any other is kept,
+// even with the deployment's content, rather than taken for the deployment.
+func TestInterruptedCopyInALedgerWithoutTheMark(t *testing.T) {
+	for _, edit := range []string{"", "DEPLOYED"} {
+		sb := newSandbox(t, halves[1])
+		copyMoves(t, true)
+		host := sb.hostFile("f", "ORIGINAL")
+		sb.moduleFile("p", "f", "DEPLOYED")
+		func() {
+			afterCopy = func() { panic(crash{}) }
+			defer func() { afterCopy = nil; _ = recover() }()
+			_ = sb.activate("p")
+		}()
+		l, err := sb.s.LoadLedger("p")
+		must(t, err)
+		l.Entries[0].BackingUp = false
+		must(t, sb.s.saveLedger(l))
+		if edit != "" {
+			must(t, os.WriteFile(host, []byte(edit), 0o644))
+		}
+		before, err := os.Lstat(host)
+		must(t, err)
+
+		err = sb.s.Rollback("p")
+		if after, lerr := os.Lstat(host); lerr != nil || !os.SameFile(before, after) || sb.read("f") != cmp.Or(edit, "ORIGINAL") {
+			t.Fatalf("edit %q: rollback = %v; the host file was replaced or changed (%v)", edit, err, lerr)
+		}
+		if l, _ := sb.s.LoadLedger("p"); (edit == "") != (err == nil && l == nil) {
+			t.Errorf("edit %q: rollback = %v, ledger %v", edit, err, l)
+		}
+	}
+}
+
+// After a crash while teardown copies the backup back, the deployment is
+// already gone: a host file written since is the user's, even one with the
+// deployment's content, and a turn-off without -f refuses.
+func TestHostWrittenAfterAnInterruptedRestoreIsForeign(t *testing.T) {
+	sb := newSandbox(t, halves[1])
+	copyMoves(t, true)
+	host := sb.hostFile("f", "ORIGINAL")
+	sb.moduleFile("p", "f", "DEPLOYED")
+	must(t, sb.activate("p"))
+	func() {
+		afterCopy = func() { panic(crash{}) }
+		defer func() { afterCopy = nil; _ = recover() }()
+		_ = sb.deactivate("p", false)
+	}()
+	must(t, os.WriteFile(host, []byte("DEPLOYED"), 0o644))
+
+	if err := sb.deactivate("p", false); !errors.Is(err, ErrForeign) || sb.read("f") != "DEPLOYED" {
+		t.Fatalf("deactivate = %v, f = %q; want ErrForeign and the file kept", err, sb.read("f"))
+	}
+}
+
+// An activation that stops before the host's file reaches the backup path
+// deployed nothing, so its rollback leaves the host file as it is, even one
+// that looks like the deployment, and never moves a stranger at the backup
+// path onto the host.
+func TestRollbackBeforeTheBackupLeavesTheHost(t *testing.T) {
+	strangerAtBackup := func(sb *sandbox) {
+		backup := filepath.Join(sb.s.StateDir, "backups", "orig", "etc", "f")
+		sb.s.crashHook = func() {
+			sb.s.crashHook = nil
+			must(sb.t, os.MkdirAll(filepath.Dir(backup), 0o700))
+			must(sb.t, os.WriteFile(backup, []byte("STRANGER"), 0o644))
+		}
+	}
+	failSync := func(sb *sandbox) {
+		syncParent = func(string) error { return errors.New("injected fsync failure") }
+		sb.t.Cleanup(func() { syncParent = syncDir })
+	}
+	for _, tc := range []struct {
+		name  string
+		half  int
+		exdev bool
+		stop  func(*sandbox)
+	}{
+		{"system: backup path taken", 1, false, strangerAtBackup},
+		{"system: backup path taken across filesystems", 1, true, strangerAtBackup},
+		{"home: backup path taken", 0, false, strangerAtBackup},
+		{"home: failure before the move", 0, false, failSync},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := newSandbox(t, halves[tc.half])
+			copyMoves(t, tc.exdev)
+			src := sb.moduleFile("p", "f", "DEPLOYED")
+			host := filepath.Join(sb.host, "f")
+			if sb.s.Copy {
+				sb.hostFile("f", "DEPLOYED")
+			} else {
+				must(t, os.Symlink(src, host)) // the user's own link
+			}
+			before, err := os.Lstat(host)
+			must(t, err)
+			tc.stop(sb)
+
+			if err := sb.activate("p"); err == nil || strings.Contains(err.Error(), "rollback") {
+				t.Fatalf("activate = %v, want a failure and a complete rollback", err)
+			}
+			after, err := os.Lstat(host)
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatalf("the host file was replaced or removed (%v)", err)
+			}
+		})
+	}
 }
 
 // A host file identical to the backup is the user's edit unless the ledger
@@ -911,27 +1021,32 @@ func TestMoveKeepsASourceEditedDuringTheCopy(t *testing.T) {
 	}
 }
 
-// The same during activation: the user saves the original while it is
-// being copied into the store. Activation fails, and the rollback keeps
-// the edited file and the copy of the original it had.
+// An original edited while activation copies it across filesystems keeps
+// the edit and the copy, even an edit with the deployment's content: the
+// rollback leaves both, since nothing was deployed, and finishes, so the
+// module can be turned on again.
 func TestOriginalEditedDuringActivationIsKept(t *testing.T) {
-	eachHalf(t, func(t *testing.T, sb *sandbox) {
-		copyMoves(t, true)
-		host := sb.hostFile("f", "ORIGINAL")
-		sb.moduleFile("p", "f", "p")
-		afterCopy = func() { must(t, os.WriteFile(host, []byte("EDITED"), 0o644)) }
-		t.Cleanup(func() { afterCopy = nil })
+	for _, edit := range []string{"EDITED", "p"} {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			copyMoves(t, true)
+			host := sb.hostFile("f", "ORIGINAL")
+			sb.moduleFile("p", "f", "p")
+			afterCopy = func() { must(t, os.WriteFile(host, []byte(edit), 0o644)) }
+			t.Cleanup(func() { afterCopy = nil })
 
-		if err := sb.activate("p"); !errors.Is(err, errChangedDuringMove) {
-			t.Fatalf("activate = %v, want errChangedDuringMove", err)
-		}
-		if got := sb.read("f"); got != "EDITED" {
-			t.Errorf("f = %q, want the edit kept", got)
-		}
-		if got := sb.stored("backups/orig/etc/f"); got != "ORIGINAL" {
-			t.Errorf("backup = %q, want the original kept", got)
-		}
-	})
+			if err := sb.activate("p"); !errors.Is(err, errChangedDuringMove) || strings.Contains(err.Error(), "rollback") {
+				t.Fatalf("activate = %v, want errChangedDuringMove and a complete rollback", err)
+			}
+			if got := sb.read("f"); got != edit {
+				t.Errorf("f = %q, want the edit %q kept", got, edit)
+			}
+			if got := sb.stored("backups/orig/etc/f"); got != "ORIGINAL" {
+				t.Errorf("backup = %q, want the original kept", got)
+			}
+			afterCopy = nil
+			must(t, sb.activate("p"))
+		})
+	}
 }
 
 // A restore that recreated the directory its backup goes into, and failed
