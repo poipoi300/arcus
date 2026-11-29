@@ -1428,6 +1428,33 @@ func TestNothingIsDoneThroughASymlinkedStoreDirectory(t *testing.T) {
 			sb.wantEntries("a", 1)
 		})
 	})
+	// The upper layer's backup is checked before anything reads it, so
+	// nothing looks through the link even where it leads somewhere
+	// unreadable, and the refusal names the link.
+	t.Run("splice through a link to an unreadable directory", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory permissions")
+		}
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.moduleFile("a", "foo", "from a")
+			sb.moduleFile("b", "foo", "from b")
+			must(t, sb.activate("a"))
+			must(t, sb.activate("b"))
+			victim, _ := sb.linkStoreDir("backups/a/etc", "foo")
+			must(t, os.Chmod(victim, 0))
+			t.Cleanup(func() { _ = os.Chmod(victim, 0o755) })
+
+			wantSymlinkRefusal(t, sb.deactivate("a", false))
+			findings, err := sb.s.Audit("a", sb.stack)
+			must(t, err)
+			if joined := strings.Join(findings, "\n"); !strings.Contains(joined, "is a symlink") {
+				t.Errorf("Audit = %s, want the symlinked store directory", joined)
+			}
+			if !sb.s.Copy {
+				wantSymlinkRefusal(t, sb.s.CheckRename("a", "c", sb.stack))
+			}
+		})
+	})
 	t.Run("rename", func(t *testing.T) {
 		eachHalf(t, func(t *testing.T, sb *sandbox) {
 			sb.moduleFile("a", "foo", "from a")

@@ -34,10 +34,11 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 	deployed := make(map[string]bool, len(l.Entries))
 	for i, e := range l.Entries {
 		deployed[e.Src] = true
-		// Below a symlinked parent, the host's or the backup's in the
-		// store, the deployment can't be judged, and teardown refuses; the
-		// module's source can still be checked.
-		if hit, perr := s.linkedParent(e.Host, e.Backup); hit.dir != "" {
+		// Below a symlinked parent, the host's, the backup's in the store
+		// or that of the layer above, which splicing works on, the
+		// deployment can't be judged, and teardown refuses; the module's
+		// source can still be checked.
+		if hit, perr := s.linkedParent(e.Host, e.Backup, upperBackup(e.Host, above)); hit.dir != "" {
 			symlinkHits = append(symlinkHits, hit)
 		} else if perr != nil && !s.hiddenInStore(hit.host, perr) {
 			entryFindings = append(entryFindings, s.inspectFinding(hit.host, perr))
@@ -88,12 +89,6 @@ func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string 
 	st, err := s.auditStep(l, idx, above)
 	if err != nil {
 		return []string{s.inspectFinding(e.Host, err)}
-	}
-	if st.next != nil {
-		// Splicing removes or moves aside the upper layer's backup.
-		if err := s.symlinkProblem(st.loc); err != nil && !s.hiddenInStore(st.loc, err) {
-			return []string{err.Error()}
-		}
 	}
 	// auditStep can't see into a backup store this process can't read:
 	// root-only on the system half, which doctor checks without sudo. That

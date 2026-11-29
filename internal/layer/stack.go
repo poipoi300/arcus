@@ -782,22 +782,34 @@ func (s *Stacker) unreadableInStore(path string) bool {
 // system half, which root-only paths may be hidden from.
 func (s *Stacker) unprivSystem() bool { return s.Copy && os.Geteuid() != 0 }
 
-func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(string) (bool, error)) (step, error) {
-	e := l.Entries[idx]
-	st := step{idx: idx}
+// upper finds the lowest layer in above that deploys host, whose backup
+// holds the deployment below it, and its entry.
+func upper(host string, above []*Ledger) (*Ledger, int) {
 	for _, a := range above {
 		if a == nil {
 			continue
 		}
-		if j := a.find(e.Host); j >= 0 {
-			st.next, st.nextIdx = a, j
-			break
+		if j := a.find(host); j >= 0 {
+			return a, j
 		}
 	}
+	return nil, 0
+}
 
-	if st.next == nil {
-		st.loc = e.Host
-	} else {
+// upperBackup is the backup of upper's entry, which splicing an entry for
+// host out removes or moves aside, or "". It is checked for a symlinked
+// parent before planStep reads it.
+func upperBackup(host string, above []*Ledger) string {
+	if a, j := upper(host, above); a != nil {
+		return a.Entries[j].Backup
+	}
+	return ""
+}
+
+func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(string) (bool, error)) (step, error) {
+	e := l.Entries[idx]
+	st := step{idx: idx, loc: e.Host}
+	if st.next, st.nextIdx = upper(e.Host, above); st.next != nil {
 		st.loc = st.next.Entries[st.nextIdx].Backup
 		if e.Backup != "" && st.loc == e.Backup {
 			st.finished = true // already spliced out
@@ -943,7 +955,8 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 	var symlinkHits []symlinkHit
 	var lookupErrs, foreign []string
 	for i, e := range l.Entries {
-		if hit, perr := s.linkedParent(e.Host, e.Backup); hit.dir != "" {
+		// Splicing removes or moves aside the upper layer's backup.
+		if hit, perr := s.linkedParent(e.Host, e.Backup, upperBackup(e.Host, above)); hit.dir != "" {
 			symlinkHits = append(symlinkHits, hit)
 			continue
 		} else if perr != nil {
@@ -954,16 +967,6 @@ func (s *Stacker) Deactivate(ctx context.Context, module string, activeStack []s
 		if perr != nil {
 			lookupErrs = append(lookupErrs, perr.Error())
 			continue
-		}
-		if st.next != nil {
-			// Splicing removes or moves aside the upper layer's backup.
-			if hit, perr := s.linkedParent(st.loc); hit.dir != "" {
-				symlinkHits = append(symlinkHits, hit)
-				continue
-			} else if perr != nil {
-				lookupErrs = append(lookupErrs, perr.Error())
-				continue
-			}
 		}
 		if st.next == nil && e.Backup != "" {
 			if _, berr := statExists(e.Backup); berr != nil {
@@ -1054,7 +1057,7 @@ func (s *Stacker) restoreProblem(e Entry, st step) error {
 
 func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool) error {
 	e := l.Entries[idx]
-	if err := s.symlinkProblem(e.Host, e.Backup); err != nil {
+	if err := s.symlinkProblem(e.Host, e.Backup, upperBackup(e.Host, above)); err != nil {
 		return err
 	}
 	st, err := s.planStep(l, idx, above)
@@ -1063,11 +1066,6 @@ func (s *Stacker) teardownEntry(l *Ledger, idx int, above []*Ledger, force bool)
 	}
 	if st.finished {
 		return nil
-	}
-	if st.next != nil {
-		if err := s.symlinkProblem(st.loc); err != nil {
-			return err
-		}
 	}
 	if st.foreign && !force {
 		return fmt.Errorf("%w: %s changed during teardown", ErrForeign, st.loc)
@@ -1551,7 +1549,7 @@ func (s *Stacker) checkRename(oldName, newName string, activeStack []string) (*r
 		}
 	}
 	for i, e := range p.l.Entries {
-		if e.Kind != KindLink || linked(e.Host) {
+		if e.Kind != KindLink || linked(e.Host) || linked(upperBackup(e.Host, p.above)) {
 			continue
 		}
 		st, err := s.planStep(p.l, i, p.above)
