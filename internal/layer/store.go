@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/grunclepug/arcus/internal/atomicfile"
 )
 
@@ -115,10 +117,10 @@ func (s *Stacker) restoredDirMode() fs.FileMode {
 
 // mkdirAllDurable creates dir and its missing parents, private in the state
 // directory and restoredDirMode beside a host, then makes the entry of dir
-// and of every ancestor below the half's root durable (syncChain). The root
-// of a path in the state directory is "/": the state directory and any of
-// its ancestors (~/.local/state on a new system) may be new, and a retry
-// can't tell which ones an earlier attempt created.
+// and of every ancestor arcus could have created durable (syncChain). For a
+// host path that is anything below Target. For a path in the state
+// directory it may be any ancestor: the state directory and its parents
+// (~/.local/state on a new system) may be new.
 func (s *Stacker) mkdirAllDurable(dir string) error {
 	mode, root := s.restoredDirMode(), s.Target
 	if isWithin(dir, s.StateDir) {
@@ -132,12 +134,21 @@ func (s *Stacker) mkdirAllDurable(dir string) error {
 
 // syncChain fsyncs the parent of dir and of each of its ancestors below
 // root: a file moved into dir is lost with a directory whose own entry never
-// reached the disk. It syncs every one, not only those it created: a retry
-// can't tell the directories an earlier attempt created and failed to sync
-// from those that were always there.
+// reached the disk. A retry can't tell the directories an earlier attempt
+// created and failed to sync from those that were always there, so it syncs
+// every one this process could have created, and stops at a directory it
+// can't write to, such as a 0711 /home or a read-only "/". Nothing in that
+// directory is arcus's, and its entries are as durable as they will get.
 func syncChain(dir, root string) error {
 	for d := dir; d != root && isWithin(d, root) && d != filepath.Dir(d); d = filepath.Dir(d) {
-		if err := syncParent(d); err != nil {
+		err := unix.Faccessat(unix.AT_FDCWD, filepath.Dir(d), unix.W_OK, unix.AT_EACCESS)
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EROFS) {
+			return nil
+		}
+		if err == nil {
+			err = syncParent(d)
+		}
+		if err != nil {
 			return fmt.Errorf("syncing the directory that holds %q: %w", d, err)
 		}
 	}

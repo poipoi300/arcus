@@ -1922,3 +1922,43 @@ func TestRetagPlansEveryPathOnce(t *testing.T) {
 		assertSame(t, before, sb.snapDir(outside))
 	})
 }
+
+// A search-only directory above the target and the state directory, such
+// as a 0711 /home, holds nothing arcus created. Moving files into the store
+// and back again never opens it to sync it, whether the move is an
+// activation, a rename that CheckRename passed, or a forced teardown.
+func TestStoreMovesUnderASearchOnlyAncestor(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	eachHalf(t, func(t *testing.T, sb *sandbox) {
+		sb.hostFile("f", "original f")
+		sb.hostFile("g", "original g")
+		sb.moduleFile("p", "f", "from p")
+		sb.moduleFile("p", "g", "from p")
+		sb.moduleFile("top", "f", "from top")
+		above := filepath.Dir(sb.root)
+		must(t, os.Chmod(above, 0o111))
+		t.Cleanup(func() { _ = os.Chmod(above, 0o755) })
+
+		must(t, sb.activate("p"))
+		must(t, sb.activate("top"))
+		oldDir, newDir := sb.s.Dirs["p"], filepath.Join(sb.profDir, "r")
+		must(t, sb.s.CheckRename("p", "r", sb.stack))
+		must(t, os.Rename(oldDir, newDir))
+		delete(sb.s.Dirs, "p")
+		sb.s.Dirs["r"] = newDir
+		must(t, sb.s.Rename("p", "r", oldDir, newDir, sb.stack))
+		sb.stack = []string{"r", "top"}
+		must(t, sb.deactivate("top", false))
+		must(t, os.Remove(filepath.Join(sb.host, "g")))
+		must(t, os.WriteFile(filepath.Join(sb.host, "g"), []byte("edited"), 0o644))
+		must(t, sb.deactivate("r", true))
+		if got := sb.read("f"); got != "original f" {
+			t.Errorf("f = %q", got)
+		}
+		if got := sb.stored("foreign/etc/g"); got != "edited" {
+			t.Errorf("foreign/etc/g = %q", got)
+		}
+	})
+}
