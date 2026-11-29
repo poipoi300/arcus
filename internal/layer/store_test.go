@@ -1693,3 +1693,45 @@ func TestPreviewPlansAnUnreadableOriginalIntoTheStore(t *testing.T) {
 		t.Fatalf("plan = %+v, want secret.conf backed up into the store", plan)
 	}
 }
+
+// A directory the user removed from /etc comes back readable by everyone
+// when a file kept beside the host needs it, as it does for a restore.
+func TestSidecarFallbackRecreatesASystemDirectoryReadable(t *testing.T) {
+	setUp := func(t *testing.T) *sandbox {
+		sb := newSandbox(t, halves[1])
+		sb.moduleFile("a", "sub/rc", "from a")
+		sb.moduleFile("b", "sub/rc", "from b")
+		must(t, sb.activate("a"))
+		must(t, sb.activate("b"))
+		return sb
+	}
+	assertReadable := func(t *testing.T, sb *sandbox) {
+		t.Helper()
+		info, err := os.Stat(filepath.Join(sb.host, "sub"))
+		must(t, err)
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("recreated %s has mode %04o, want 0755", filepath.Join(sb.host, "sub"), info.Mode().Perm())
+		}
+	}
+	t.Run("edit set aside during a splice", func(t *testing.T) {
+		sb := setUp(t)
+		blocker := filepath.Join(sb.s.StateDir, "foreign", "etc", "sub")
+		must(t, os.MkdirAll(filepath.Dir(blocker), 0o700))
+		must(t, os.WriteFile(blocker, []byte("aside earlier"), 0o600))
+		lb, err := sb.s.LoadLedger("b")
+		must(t, err)
+		must(t, os.WriteFile(lb.Entries[0].Backup, []byte("edited"), 0o644))
+		must(t, os.RemoveAll(filepath.Join(sb.host, "sub")))
+
+		must(t, sb.deactivate("a", true))
+		assertReadable(t, sb)
+	})
+	t.Run("backup retagged beside the host", func(t *testing.T) {
+		sb := setUp(t)
+		must(t, os.WriteFile(filepath.Join(sb.s.StateDir, "backups", "c"), []byte("blocked"), 0o600))
+		must(t, os.RemoveAll(filepath.Join(sb.host, "sub")))
+
+		must(t, sb.s.Rename("a", "c", sb.s.Dirs["a"], filepath.Join(sb.profDir, "c"), sb.stack))
+		assertReadable(t, sb)
+	})
+}

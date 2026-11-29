@@ -67,7 +67,7 @@ func (s *Stacker) BackupTag(backup string) string {
 // store can't take it, creating its parent directories. They are arcus's
 // own data, so no ledger records them. journal is as for moveDurable.
 func (s *Stacker) moveIn(from, to string, journal func(copying bool) error) error {
-	if err := s.mkdirAllDurable(filepath.Dir(to), 0o700); err != nil {
+	if err := s.mkdirAllDurable(filepath.Dir(to)); err != nil {
 		return err
 	}
 	return moveDurable(from, to, journal)
@@ -80,7 +80,7 @@ func (s *Stacker) moveIn(from, to string, journal func(copying bool) error) erro
 // refuses to link a file this process doesn't own (fs.protected_hardlinks),
 // it is copied, which CheckRename has made sure is possible.
 func (s *Stacker) linkIn(from, to string) error {
-	if err := s.mkdirAllDurable(filepath.Dir(to), 0o700); err != nil {
+	if err := s.mkdirAllDurable(filepath.Dir(to)); err != nil {
 		return err
 	}
 	err := error(syscall.EXDEV)
@@ -97,8 +97,9 @@ func (s *Stacker) linkIn(from, to string) error {
 	return atomicfile.SyncDir(filepath.Dir(to))
 }
 
-// restoredDirMode is the mode of a directory a restore recreates because
-// the user removed it along with the deployment. Its old mode is unknown. On
+// restoredDirMode is the mode of a directory beside a host that a restore,
+// or a file kept beside the host, recreates because the user removed it
+// along with the deployment. Its old mode is unknown. On
 // the home half it may have been private, like ~/.ssh, so it comes back
 // readable only by the user; a mode too strict is safer than one that
 // exposes the restored file. The system half's directories in /etc and
@@ -111,18 +112,19 @@ func (s *Stacker) restoredDirMode() fs.FileMode {
 	return 0o700
 }
 
-// mkdirAllDurable creates dir and its missing parents, then makes the
-// entry of dir and of every ancestor below the half's root durable
-// (syncChain). The root of a path in the state directory is "/": the state
-// directory and any of its ancestors (~/.local/state on a new system) may be
-// new, and a retry can't tell which ones an earlier attempt created.
-func (s *Stacker) mkdirAllDurable(dir string, mode fs.FileMode) error {
+// mkdirAllDurable creates dir and its missing parents, private in the state
+// directory and restoredDirMode beside a host, then makes the entry of dir
+// and of every ancestor below the half's root durable (syncChain). The root
+// of a path in the state directory is "/": the state directory and any of
+// its ancestors (~/.local/state on a new system) may be new, and a retry
+// can't tell which ones an earlier attempt created.
+func (s *Stacker) mkdirAllDurable(dir string) error {
+	mode, root := s.restoredDirMode(), s.Target
+	if isWithin(dir, s.StateDir) {
+		mode, root = 0o700, "/"
+	}
 	if err := os.MkdirAll(dir, mode); err != nil {
 		return fmt.Errorf("creating %q: %w", dir, err)
-	}
-	root := s.Target
-	if isWithin(dir, s.StateDir) {
-		root = "/"
 	}
 	return syncChain(dir, root)
 }
