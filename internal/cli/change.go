@@ -293,11 +293,14 @@ func (a *app) input(selected []string) (plan.Input, error) {
 		}
 		return plan.Input{}, err
 	}
-	return plan.Input{Desired: desired, Modules: a.modules, Protected: a.cfg.Protected, Rebuild: a.rebuild}, nil
+	return plan.Input{Desired: desired, Modules: a.modules, Protected: a.cfg.Protected, Repository: a.packages.Name(), Rebuild: a.rebuild}, nil
 }
 
 // needs reports whether kind has to be queried: something declares or owns it.
 func needs(in plan.Input, st *state.State, kind string) bool {
+	if !in.Supports(kind) {
+		return false
+	}
 	if len(st.Owned[kind]) > 0 {
 		return true
 	}
@@ -312,8 +315,8 @@ func needs(in plan.Input, st *state.State, kind string) bool {
 // present queries what of kind is on the system right now.
 func (a *app) present(kind string) (map[string]bool, error) {
 	switch kind {
-	case state.Pacman, state.AUR, state.Local:
-		return system.Installed()
+	case state.Pacman, state.Apt, state.AUR, state.Local:
+		return a.packages.Installed()
 	case state.SystemUnits:
 		return system.EnabledUnits(a.root, a.unitDirs(false))
 	case state.UserUnits:
@@ -399,13 +402,13 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 		kinds []string
 		into  *map[string]bool
 	}
-	queries := []query{{[]string{state.AUR}, &s.Installed}, {[]string{state.UserUnits}, &s.Units}, {[]string{state.HomeDirs}, &s.Dirs}, {[]string{state.HomeLinks}, &s.Links}}
+	queries := []query{{[]string{state.AUR}, &s.Installed}, {[]string{state.UserUnits}, &s.Units},
+		{[]string{state.HomeDirs}, &s.Dirs}, {[]string{state.HomeLinks}, &s.Links}}
+	leavingKinds := []string{state.AUR}
 	if h.name == "system" {
-		queries = []query{
-			{[]string{state.Pacman, state.Local, state.AUR}, &s.Installed},
-			{[]string{state.SystemUnits}, &s.Units},
-			{[]string{state.Groups}, &s.Groups},
-		}
+		leavingKinds = []string{state.Pacman, state.Local}
+		queries = []query{{[]string{in.RepositoryKind(), state.Local, state.AUR}, &s.Installed},
+			{[]string{state.SystemUnits}, &s.Units}, {[]string{state.Groups}, &s.Groups}}
 	}
 	for _, q := range queries {
 		if !slices.ContainsFunc(q.kinds, func(k string) bool { return needs(in, st, k) }) {
@@ -422,12 +425,8 @@ func (a *app) situation(in plan.Input, h *half, aurRemoved map[string]bool) (pla
 	}
 	// What depends on the packages this plan would remove, so those that
 	// other packages still need can stay.
-	kinds := []string{state.AUR}
-	if h.name == "system" {
-		kinds = []string{state.Pacman, state.Local}
-	}
 	var leaving []string
-	for _, k := range kinds {
+	for _, k := range leavingKinds {
 		leaving = append(leaving, in.Removals(st, k, s.Installed)...)
 	}
 	if len(leaving) > 0 {
@@ -549,7 +548,7 @@ func (a *app) adoptInfo(in plan.Input, s *plan.Half) error {
 		return nil
 	}
 	var err error
-	s.Explicit, err = system.Explicit()
+	s.Explicit, err = a.packages.Explicit()
 	return err
 }
 
@@ -575,15 +574,30 @@ func (a *app) systemPlan(in plan.Input, h *half, stage plan.Stage, batch []strin
 			return s.Op == plan.InstallLocal && !slices.Contains(batch, s.Names[0])
 		})
 	}
-	var repo []string
+	var repo, release []string
+	var removal *plan.Step
 	var local []plan.Step
-	for _, s := range steps {
+	for i := range steps {
+		s := &steps[i]
 		switch s.Op {
 		case plan.Install:
 			repo = append(repo, s.Names...)
+		case plan.Remove:
+			removal, release = s, s.Names
 		case plan.InstallLocal:
-			local = append(local, s)
+			local = append(local, *s)
 		}
+	}
+	kept, err := a.packages.Check(repo, release)
+	if err != nil {
+		return sit, nil, err
+	}
+	if removal != nil && len(kept) > 0 {
+		removal.Kept = append(removal.Kept, kept...)
+		removal.Names = slices.DeleteFunc(removal.Names, func(n string) bool { return slices.Contains(kept, n) })
+	}
+	if !in.Supports(state.Pacman) {
+		return sit, steps, nil
 	}
 	if len(repo) == 0 && len(local) == 0 {
 		return sit, steps, nil
@@ -675,7 +689,15 @@ func (a *app) plan(in plan.Input, note func(string)) ([]plan.Step, error) {
 	if err != nil {
 		return nil, err
 	}
-	return plan.Local(in, sit, plan.Merge(sys, usr))
+	steps := plan.Merge(sys, usr)
+	if note != nil {
+		for _, name := range in.Desired {
+			for _, skipped := range skippedPackages(in.Modules[name], in.RepositoryKind()) {
+				note(name + ": " + skipped)
+			}
+		}
+	}
+	return plan.Local(in, sit, steps)
 }
 
 // aurRemovedFrom returns the AUR packages the user plan will uninstall
@@ -716,7 +738,7 @@ func (a *app) printPlan(steps []plan.Step) {
 }
 
 var kindNames = map[string]string{
-	state.Pacman: "packages", state.AUR: "AUR packages", state.Local: "own builds",
+	state.Pacman: "packages", state.Apt: "apt packages", state.AUR: "AUR packages", state.Local: "own builds",
 	state.SystemUnits: "system units", state.UserUnits: "user units", state.Groups: "groups", state.HomeDirs: "home directories", state.HomeLinks: "home links",
 	state.HomeAppImages: "AppImages",
 }
@@ -727,8 +749,8 @@ func describe(s plan.Step) string {
 		files, units = "system files", "system units"
 	}
 	pkgs := "AUR packages"
-	if s.Kind() == state.Pacman {
-		pkgs = "packages"
+	if name := kindNames[s.Kind()]; name != "" {
+		pkgs = name
 	}
 	names := strings.Join(s.Names, " ")
 	now := ""
@@ -810,6 +832,9 @@ func describe(s plan.Step) string {
 	case plan.MarkDeps:
 		return fmt.Sprintf("mark as dependencies (no module lists them; other packages need them): %s", names)
 	case plan.RemoveUnlisted:
+		if s.Kind() == state.Apt {
+			return fmt.Sprintf("remove autoremovable packages no module lists: %s", names)
+		}
 		return fmt.Sprintf("remove packages no module lists, with the dependencies nothing else needs: %s", names)
 	}
 	return s.Op
@@ -989,7 +1014,7 @@ func (a *app) runSteps(h *half, st *state.State, steps []plan.Step, in plan.Inpu
 				return err
 			}
 		case plan.MarkAdopted:
-			if err := r.PacmanMark(true, s.Names); err != nil {
+			if err := a.packages.Mark(r, true, s.Names); err != nil {
 				return err
 			}
 		case plan.HandOver:
@@ -1029,10 +1054,10 @@ func (a *app) add(st *state.State, steps []plan.Step, r *system.Runner, save fun
 	var runErr error
 	switch steps[0].Op {
 	case plan.Install:
-		if kind == state.Pacman {
-			runErr = r.PacmanInstall(all)
-		} else {
+		if kind == state.AUR {
 			runErr = r.AURInstall(a.cfg.AURHelper, all)
+		} else {
+			runErr = a.packages.Install(r, all)
 		}
 	case plan.Enable:
 		for _, s := range steps {
@@ -1091,17 +1116,17 @@ func (a *app) remove(st *state.State, steps []plan.Step, in plan.Input, r *syste
 
 	switch steps[0].Op {
 	case plan.Remove, plan.RemoveLocal:
-		pacman := kind == state.Pacman || kind == state.Local
+		repo := kind != state.AUR
 		if len(kept) > 0 {
-			if pacman {
-				err = r.PacmanMark(false, kept)
+			if repo {
+				err = a.packages.Mark(r, false, kept)
 			} else {
 				err = r.AURMarkDeps(a.cfg.AURHelper, kept)
 			}
 		}
 		if err == nil && len(remove) > 0 {
-			if pacman {
-				err = r.PacmanRemove(remove)
+			if repo {
+				err = a.packages.Remove(r, remove)
 			} else {
 				err = r.AURRemove(a.cfg.AURHelper, remove)
 			}

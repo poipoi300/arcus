@@ -121,7 +121,7 @@ func (a *app) execSystem(args []string) error {
 		if plan.Hash(steps) != *hash {
 			return errors.New("the packages to clean changed since the plan was shown; nothing was done, run the command again")
 		}
-		return runClean(steps, r)
+		return a.runClean(steps, r)
 	}
 
 	s := plan.Stage(*stage)

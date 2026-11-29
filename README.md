@@ -1,10 +1,10 @@
 # arcus
 
-Install Arch Linux and manage it as a stack of small, swappable modules.
+Manage Arch Linux, Debian and Ubuntu as a stack of small, swappable modules.
 
 ## Overview
 
-arcus is a toolkit on top of stock Arch Linux. `arcus` is the day-to-day manager: modules bundle packages, dotfiles, system files, services and groups, profiles group the modules several machines share, and each machine's host file records which are on, so the setup can be reproduced anywhere. `arcus-install` runs from the Arch ISO and installs a clean Arch system with arcus already on it. Both ship as static Go binaries.
+`arcus` is the day-to-day manager for Arch Linux, Debian and Ubuntu: modules bundle packages, dotfiles, system files, services and groups, profiles group the modules several machines share, and each machine's host file records which are on, so the setup can be reproduced anywhere. `arcus-install` runs from the Arch ISO and installs a clean Arch system with arcus already on it. Both ship as static Go binaries.
 
 The project is in early development: until 1.0, commands and file formats may still change.
 
@@ -12,11 +12,11 @@ The project is in early development: until 1.0, commands and file formats may st
 
 * **Layered modules**: modules stack in order, the later one wins a shared file, and any module can be turned off in any order with the files below it restored byte for byte.
 * **Profiles**: a profile such as `laptop` lists the modules a kind of machine gets; the machine's host file picks profiles and adds its own modules on top.
-* **Every resource kind is reversible**: turning a module off removes the packages, units, groups and files it brought, whether arcus installed them or took them over (packages it takes over are marked explicitly installed, like the ones it installs), but never ones another module still wants or that are protected. A package another installed package still needs stays, marked as a dependency, so pacman removes it with the last package that needs it. A unit another module's unit pulls in through `Also=` stays enabled, and any staying unit `systemctl disable` would take along through `Also=` is re-enabled in the same step (or refused at plan time if it can't be restored cleanly, or if disabling a bare template would wipe an unmanaged instance).
-* **Same result on any machine**: a machine set up by hand ends up like a fresh install of the same profile after `arcus machine`, `apply` and `clean`.
-* **Own builds**: a module can carry PKGBUILD recipes; arcus builds them with makepkg as you, installs them with pacman, and rebuilds when a recipe changes. An own build that another pending one needs to build (its `depends`, `makedepends` and `checkdepends` as `makepkg --printsrcinfo` lists them, by name or through `provides`) is built and installed in an earlier batch, and one that a package depends on is installed with it or before; unrelated builds share a batch, a batch doesn't remove what one of its builds needs, and a dependency cycle is refused before anything changes.
+* **Every resource kind is reversible**: turning a module off removes the packages, units, groups and files it brought, whether arcus installed them or took them over (packages it takes over are marked explicitly installed, like the ones it installs), but never ones another module still wants or that are protected. On Arch, a package another installed package still needs stays, marked as a dependency, so pacman removes it with the last package that needs it. A unit another module's unit pulls in through `Also=` stays enabled, and any staying unit `systemctl disable` would take along through `Also=` is re-enabled in the same step (or refused at plan time if it can't be restored cleanly, or if disabling a bare template would wipe an unmanaged instance).
+* **Reproduce an Arch profile**: a machine set up by hand ends up like a fresh install of the same profile after `arcus machine`, `apply` and `clean`.
+* **Own builds on Arch**: a module can carry PKGBUILD recipes; arcus builds them with makepkg as you, installs them with pacman, and rebuilds when a recipe changes. An own build that another pending one needs to build (its `depends`, `makedepends` and `checkdepends` as `makepkg --printsrcinfo` lists them, by name or through `provides`) is built and installed in an earlier batch, and one that a package depends on is installed with it or before; unrelated builds share a batch, a batch doesn't remove what one of its builds needs, and a dependency cycle is refused before anything changes.
 * **AppImages**: a module can pin a vendor AppImage by URL and sha256; arcus downloads it into `$HOME` as you, updates it when the pin moves, and leaves it alone once the app updates itself.
-* **Conflicts in the plan**: an installed package that a package to install conflicts with is listed in the plan and removed right before its replacement goes in, unless a module wants it.
+* **Package conflicts on Arch**: an installed package that a package to install conflicts with is listed in the plan and removed right before its replacement goes in, unless a module wants it.
 * **Clean on request**: `apply` never touches packages arcus didn't install; `arcus clean` removes the ones no module lists, after showing its plan.
 * **Updates**: from a clone with `make install`, or `arcus update` for the latest release, checksum-verified.
 * **Plan, then act**: every change is shown before it runs, including diffs of changed system files.
@@ -31,8 +31,8 @@ The project is in early development: until 1.0, commands and file formats may st
 
 ### Requirements
 
-* Arch Linux with sudo, and yay, paru or aurlock for AUR packages
-* `base-devel` for own builds
+* Arch Linux, Debian or Ubuntu with sudo. The APT backend is tested on Debian 13 and Ubuntu 24.04.
+* On Arch: yay, paru or aurlock for AUR packages and `base-devel` for own builds
 * git for the state history (without it, arcus works and records nothing)
 * To build from source: Go 1.27.3 or newer and Make
 
@@ -95,6 +95,18 @@ arcus clean -n             # shows what's left: dependencies nothing needs any m
 
 `arcus doctor` also reports what the modules don't account for: a machine module older than what `arcus machine` would write, enabled system units in `/etc/systemd/system` and user units in `$XDG_CONFIG_HOME/systemd/user` and groups that no module that's on lists (following `Also=` in the unit files), and, with aurlock, approvals no module lists. It only reports these; `-fix` never disables a unit, leaves a group or rewrites the machine module. On machines upgraded from an older arcus whose `base` module predates this check, add the system defaults you want kept (`getty@tty1.service`, `remote-fs.target`, `systemd-userdbd.socket`) to `base`. Any user unit a module previously adopted through a global `/etc/systemd/user` link is enabled once in `$XDG_CONFIG_HOME/systemd/user` on the next `apply`.
 
+### Debian and Ubuntu
+
+The manager selects APT when `ID` or `ID_LIKE` in `os-release` includes `debian` or `ubuntu`. A module can list both sets of packages. Debian and Ubuntu use `packages.apt`, while Arch uses `packages.pacman`, `packages.aur` and `packages.local`. `plan` and `ls` show the skipped lists. A module can deploy its files, units, groups and AppImages even when it has no packages for the host.
+
+List concrete native or architecture-independent package names in `apt`. APT installs Recommends according to the system's settings. arcus marks packages it installs or takes over as manual. Turning a module off uses `apt-get remove`, which leaves package configuration files. Packages another installed package still needs stay installed and are marked automatic. APT's automatically installed dependencies are eligible for `arcus clean` when APT reports them as autoremovable and no module lists them. `clean` keeps unlisted manual packages on APT hosts. If it marks any packages manual, run it again to see which dependencies can still be removed.
+
+`arcus new -unlisted` writes unlisted manual packages under `packages.apt`. The Ubuntu installer marks many packages as manual, including parts of the installed system. Review the generated list before taking it over. Keep packages you always want in `protected` in `config.toml`. `apt`, `dpkg`, `sudo` and `systemd` are protected by default. Packages installed for a foreign architecture are left out of the generated module.
+
+AUR, own builds, `arcus rebuild`, and the boot and hardware detection in `arcus machine` are Arch-only. `arcus-install` still installs Arch from the Arch ISO.
+
+### The Arch installer and starter config
+
 On the Arch ISO, `arcus-install` opens a TUI that writes an install plan and runs it, or saves it to `/root/plan.toml`. Without a dotfiles repository, it writes the starter config in [examples/](examples/) (`config.toml`, `profiles/` and `modules/`, including a `desktop` profile with Sway — log in on tty1 and run `sway`) to `~/.config/arcus`. `arcus-install detect` shows the hardware modules a machine needs, `arcus-install check plan.toml` validates a plan against the machine without changing anything, and `arcus-install run plan.toml` installs it.
 
 See [examples/](examples/) for a working starter configuration laid out like `~/.config/arcus` that you can read or copy (`config.toml`, `profiles/` and `modules/`). A module is a directory with a `module.toml`, a `home/` tree that is linked into `$HOME`, a `system/` tree that is copied into `/etc` and `/usr/local` as root, and a `pkg/<name>/PKGBUILD` recipe for each own build. Python bytecode caches (`__pycache__/`) in `home/` and `system/` are never deployed. The next `apply` removes those an earlier version deployed, and in `home/` also ones Python has rewritten since:
@@ -112,6 +124,7 @@ groups    = ["video"]
 pacman = ["foot", "wmenu", "waybar"]
 aur    = []
 local  = []                 # own builds, from pkg/<name>/
+apt    = ["foot", "waybar"] # Debian and Ubuntu
 
 [units]
 system = []                 # concrete units or instances (e.g. "getty@tty1.service"), never bare templates ("getty@.service")
@@ -165,7 +178,7 @@ modules  = ["aurora"]
 | `XDG_STATE_HOME` | | `~/.local/state` | Holds the host file (`arcus/host.toml`) and the user half's state and ledgers in `arcus/` |
 | `XDG_CACHE_HOME` | | `~/.cache` | Holds own builds, their packages and sources in `arcus/` |
 | `aur_helper` in `config.toml` | | `yay` | AUR helper: `yay`, `paru` or `aurlock`. The installer builds yay or paru from the AUR; aurlock has to come from a module's own build. |
-| `protected` in `config.toml` | | base, base-devel, linux, linux-firmware, sudo, pacman, systemd, the AUR helper | Extra packages arcus never removes |
+| `protected` in `config.toml` | | Arch: base, base-devel, linux, linux-firmware, sudo, pacman, systemd, the AUR helper. APT: apt, dpkg, sudo, systemd. | Extra packages arcus never removes |
 | `module_dirs` in `config.toml` | | none | Extra directories of user modules |
 
 ## State and history
@@ -190,6 +203,7 @@ When `~/.config/arcus` is in a git repository, as with a dotfiles repository, ea
 * `make lint`: `go vet`, staticcheck, and a check that `arcus` doesn't depend on the TUI packages.
 * `make build`: build `bin/arcus` and `bin/arcus-install`.
 * `make release`: build both and write `bin/sha256sums.txt`. Pushing a `v*` tag that matches `VERSION` in `config.mk` makes CI publish them as a GitHub release.
+* `make apt-test`: run the manager in Ubuntu 24.04 and Debian 13 containers (needs Docker and network access for the images and packages).
 * `make vm-test`: boot the Arch ISO in QEMU and run `arcus-install` there (needs `qemu-base` and `edk2-ovmf`; slow).
 * `make vm-try`: run the installer TUI by hand in a QEMU window; `make vm-try BOOT=1` boots what it installed (needs `qemu-ui-gtk`).
 * `make clean`: remove `bin/`.

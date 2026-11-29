@@ -13,7 +13,7 @@ import (
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/machine"
 	"github.com/grunclepug/arcus/internal/profile"
-	"github.com/grunclepug/arcus/internal/system"
+	"github.com/grunclepug/arcus/internal/state"
 )
 
 // cmdMachine writes the machine module from the running system: what it
@@ -95,7 +95,10 @@ func (a *app) machineHint() string {
 }
 
 func (a *app) machineFacts() (machine.Facts, error) {
-	installed, err := system.Installed()
+	if a.packages.Name() != state.Pacman {
+		return machine.Facts{}, errors.New("'arcus machine' is only available on Arch")
+	}
+	installed, err := a.packages.Installed()
 	if err != nil {
 		return machine.Facts{}, err
 	}

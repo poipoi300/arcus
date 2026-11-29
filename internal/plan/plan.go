@@ -112,7 +112,7 @@ type Step struct {
 	Now     bool     `json:"now,omitempty"`     // units: also start or stop them
 	Changes []string `json:"changes,omitempty"` // "+ path", "- path", "~ path" (changed module), "! path" (replaced)
 	Recipe  string   `json:"recipe,omitempty"`  // own builds: hash of the recipe to build or install
-	Of      string   `json:"of,omitempty"`      // hand-over: the resource kind
+	Of      string   `json:"of,omitempty"`      // explicit resource kind when the operation does not imply it
 	// Package removals: released packages that stay installed, marked as
 	// dependencies, because packages outside the removal need them.
 	Kept []string `json:"kept,omitempty"`
@@ -150,15 +150,39 @@ func (s Step) Kind() string {
 // Input is what both halves are planned from.
 type Input struct {
 	// Desired is the resolved desired modules in stack order.
-	Desired   []string
-	Modules   module.Set
-	Protected []string
+	Desired    []string
+	Modules    module.Set
+	Protected  []string
+	Repository string // state.Apt on apt hosts; the default is state.Pacman
 	// Rebuild forces these own builds to be built and installed again.
 	Rebuild []string
 }
 
+// RepositoryKind returns the package ownership kind for this host.
+func (in Input) RepositoryKind() string {
+	if in.Repository == state.Apt {
+		return state.Apt
+	}
+	return state.Pacman
+}
+
+// Supports reports whether kind applies to this host.
+func (in Input) Supports(kind string) bool {
+	switch kind {
+	case state.Pacman, state.AUR, state.Local:
+		return in.RepositoryKind() == state.Pacman
+	case state.Apt:
+		return in.RepositoryKind() == state.Apt
+	default:
+		return true
+	}
+}
+
 // Declares returns what each desired module lists for kind.
 func (in Input) Declares(kind string) map[string][]string {
+	if !in.Supports(kind) {
+		return nil
+	}
 	out := make(map[string][]string, len(in.Desired))
 	for _, name := range in.Desired {
 		m := in.Modules[name]
@@ -168,6 +192,8 @@ func (in Input) Declares(kind string) map[string][]string {
 		switch kind {
 		case state.Pacman:
 			out[name] = m.Packages.Pacman
+		case state.Apt:
+			out[name] = m.Packages.Apt
 		case state.AUR:
 			out[name] = m.Packages.AUR
 		case state.Local:
@@ -191,7 +217,7 @@ func (in Input) Declares(kind string) map[string][]string {
 
 // protected applies only to packages.
 func (in Input) protected(kind string) []string {
-	if kind == state.Pacman || kind == state.AUR || kind == state.Local {
+	if kind == state.Pacman || kind == state.Apt || kind == state.AUR || kind == state.Local {
 		return in.Protected
 	}
 	return nil
@@ -228,13 +254,17 @@ func (in Input) keepOnRelease(kind string) []string {
 
 // Removals returns what reconciling kind would remove, without changing st.
 func (in Input) Removals(st *state.State, kind string, present map[string]bool) []string {
-	return st.Clone().Reconcile(kind, in.Desired, in.Declares(kind), in.keepOnRelease(kind), present)
+	return in.Reconcile(st.Clone(), kind, present)
 }
 
 // Reconcile updates st's ownership record for kind as if the removals it
 // returns were carried out.
 func (in Input) Reconcile(st *state.State, kind string, present map[string]bool) []string {
-	return st.Reconcile(kind, in.Desired, in.Declares(kind), in.keepOnRelease(kind), present)
+	declares := in.Declares(kind)
+	if declares == nil {
+		return nil
+	}
+	return st.Reconcile(kind, in.Desired, declares, in.keepOnRelease(kind), present)
 }
 
 // Half is the current situation of one half.
@@ -281,9 +311,10 @@ type Half struct {
 	Explicit map[string]bool
 }
 
-// System plans the root half: pacman packages, system files, system units
+// System plans the root half: repository packages, system files, system units
 // and groups.
 func System(in Input, h Half) ([]Step, error) {
+	kind := in.RepositoryKind()
 	if err := checkReleasedLocal(in, h); err != nil {
 		return nil, err
 	}
@@ -302,9 +333,9 @@ func System(in Input, h Half) ([]Step, error) {
 	if names := slices.DeleteFunc(Adopted(in, h), func(n string) bool { return h.Explicit[n] }); len(names) > 0 {
 		steps = append(steps, Step{Stage: SystemTeardown, Op: MarkAdopted, Names: names})
 	}
-	steps = append(steps, packageRemovals(in, h, Remove, Packages, state.Pacman)...)
+	steps = append(steps, packageRemovals(in, h, Remove, Packages, kind)...)
 	steps = append(steps, packageRemovals(in, h, RemoveLocal, Packages, state.Local)...)
-	steps = append(steps, additions(in, h.State, Install, Packages, state.Pacman, h.Installed)...)
+	steps = append(steps, additions(in, h.State, Install, Packages, kind, h.Installed)...)
 	local, err := localInstalls(in, h)
 	if err != nil {
 		return nil, err
@@ -837,6 +868,9 @@ func packageRemovals(in Input, h Half, op string, stage Stage, kind string) []St
 		return steps // nothing to remove, or only a hand-over
 	}
 	s := &steps[0]
+	if kind == state.Apt {
+		s.Of = kind
+	}
 	kept := Needed(s.Names, h.RequiredBy)
 	if len(kept) > 0 {
 		s.Names = slices.DeleteFunc(s.Names, func(n string) bool { return slices.Contains(kept, n) })
@@ -1415,6 +1449,9 @@ func additions(in Input, st *state.State, op string, stage Stage, kind string, p
 		}
 		if len(missing) > 0 {
 			s := Step{Stage: stage, Op: op, Module: name, Names: missing}
+			if kind == state.Apt {
+				s.Of = kind
+			}
 			if op == Enable {
 				s.Now = in.Modules[name].Units.Now
 			}
@@ -1428,7 +1465,7 @@ func additions(in Input, st *state.State, op string, stage Stage, kind string, p
 // and those of the user half if h.User is set, sorted. Own builds are never
 // taken over: they are installed again, as explicitly installed.
 func Adopted(in Input, h Half) []string {
-	steps := additions(in, h.State, Install, Packages, state.Pacman, h.Installed)
+	steps := additions(in, h.State, Install, Packages, in.RepositoryKind(), h.Installed)
 	if h.User != nil {
 		steps = append(steps, additions(in, h.User, Install, AURInstall, state.AUR, h.Installed)...)
 	}
@@ -1447,17 +1484,14 @@ func Adopted(in Input, h Half) []string {
 func localInstalls(in Input, h Half) ([]Step, error) {
 	var steps []Step
 	covered := map[string]bool{}
+	declares := in.Declares(state.Local)
 	for _, name := range in.Desired {
-		m := in.Modules[name]
-		if m == nil {
-			continue
-		}
-		for _, pkg := range m.Packages.Local {
+		for _, pkg := range declares[name] {
 			if covered[pkg] {
 				continue
 			}
 			covered[pkg] = true
-			hash, err := module.RecipeHash(m.RecipeDir(pkg))
+			hash, err := module.RecipeHash(in.Modules[name].RecipeDir(pkg))
 			if err != nil {
 				return nil, err
 			}
@@ -1584,11 +1618,11 @@ func layerSteps(in Input, h Half, teardown, setup Stage, unlinked []string) (lay
 	return p, nil
 }
 
-// Listed returns the packages that a desired module lists, as a pacman,
-// AUR or own-build package, and the protected ones: what clean keeps.
+// Listed returns the packages that a desired module lists for this host,
+// and the protected ones: what clean keeps.
 func (in Input) Listed() map[string]bool {
 	listed := map[string]bool{}
-	for _, kind := range []string{state.Pacman, state.AUR, state.Local} {
+	for _, kind := range []string{in.RepositoryKind(), state.AUR, state.Local} {
 		for _, names := range in.Declares(kind) {
 			for _, n := range names {
 				listed[n] = true
@@ -1601,17 +1635,17 @@ func (in Input) Listed() map[string]bool {
 	return listed
 }
 
-// Installed is what pacman reports about the installed packages.
+// Installed is what the package manager reports about the installed packages.
 type Installed struct {
 	All, Explicit, Unrequired map[string]bool
 }
 
-// Clean plans arcus clean: packages that a desired module lists, or that
-// are protected, become explicitly installed; others that an installed
-// package needs become dependencies; the rest is removed, with the
-// dependencies nothing needs any more.
+// Clean makes listed and protected packages explicit and removes unlisted
+// unrequired packages. On Arch it also demotes unlisted explicit packages
+// that another package needs. APT keeps the manual marks of unlisted packages.
 func Clean(in Input, p Installed) []Step {
 	keep := in.Listed()
+	arch := in.Supports(state.Pacman)
 	var explicit, deps, remove []string
 	for _, n := range slices.Sorted(maps.Keys(p.All)) {
 		switch {
@@ -1620,13 +1654,27 @@ func Clean(in Input, p Installed) []Step {
 		case keep[n]:
 		case p.Unrequired[n]:
 			remove = append(remove, n)
-		case p.Explicit[n]:
+		case p.Explicit[n] && arch:
 			deps = append(deps, n)
 		}
 	}
+	// Promoting an APT package can make its dependencies needed again.
+	// Recompute what's autoremovable on the next clean, after the marks.
+	var changes []string
+	if !arch && len(explicit) > 0 && len(remove) > 0 {
+		remove = nil
+		changes = []string{"Run 'arcus clean' again after marking to recheck autoremovable packages."}
+	}
 	var steps []Step
-	for _, s := range []Step{{Op: MarkExplicit, Names: explicit}, {Op: MarkDeps, Names: deps}, {Op: RemoveUnlisted, Names: remove}} {
+	for _, s := range []Step{
+		{Op: MarkExplicit, Names: explicit, Changes: changes},
+		{Op: MarkDeps, Names: deps},
+		{Op: RemoveUnlisted, Names: remove},
+	} {
 		if len(s.Names) > 0 {
+			if s.Op == RemoveUnlisted && !arch {
+				s.Of = state.Apt
+			}
 			s.Stage = Packages
 			steps = append(steps, s)
 		}

@@ -362,7 +362,9 @@ func (a *app) doctorHost(o *opts, r *report) {
 // unit or leaving a group can break what was set up on purpose, so -fix
 // leaves all of it alone.
 func (a *app) doctorMachine(o *opts, r *report) {
-	a.doctorMachineModule(r)
+	if a.packages.Name() == state.Pacman {
+		a.doctorMachineModule(r)
+	}
 	if in, err := a.hostSelection(o); err == nil { // doctorHost reports the error
 		a.doctorUnits(in, r)
 		a.doctorGroups(in, r)
@@ -675,8 +677,9 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		r.problem("dangling backup %s is not referenced by any ledger (inspect it and restore or delete it by hand)", d)
 	}
 
+	in := plan.Input{Repository: a.packages.Name()}
 	for _, kind := range h.kinds {
-		if len(st.Owned[kind]) == 0 {
+		if !in.Supports(kind) || len(st.Owned[kind]) == 0 {
 			continue
 		}
 		present, err := a.present(kind)

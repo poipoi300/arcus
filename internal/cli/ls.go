@@ -14,6 +14,7 @@ import (
 	"github.com/grunclepug/arcus/internal/host"
 	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/arcus/internal/profile"
+	"github.com/grunclepug/arcus/internal/state"
 )
 
 // cmdLs lists every profile and every module, modules grouped by category
@@ -122,5 +123,34 @@ func (a *app) cmdLs(args []string) error {
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", cmp.Or(category(name), "-"), name, status, rank, from, files, requires)
 	}
-	return w.Flush()
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	for _, name := range names {
+		for _, skipped := range skippedPackages(a.modules[name], a.packages.Name()) {
+			fmt.Fprintf(a.stdout, "  = %s: %s\n", name, skipped)
+		}
+	}
+	return nil
+}
+
+// skippedPackages describes the package lists that don't apply to the host.
+func skippedPackages(m *module.Module, kind string) []string {
+	if m == nil {
+		return nil
+	}
+	var notes []string
+	skip := func(field string, names []string) {
+		if len(names) > 0 {
+			notes = append(notes, fmt.Sprintf("skipped packages.%s (%s)", field, strings.Join(names, " ")))
+		}
+	}
+	if kind == state.Apt {
+		skip(state.Pacman, m.Packages.Pacman)
+		skip(state.AUR, m.Packages.AUR)
+		skip(state.Local, m.Packages.Local)
+	} else {
+		skip(state.Apt, m.Packages.Apt)
+	}
+	return notes
 }

@@ -15,11 +15,12 @@ import (
 )
 
 // Resource kinds whose ownership is recorded. Each half records only its own
-// kinds: the system half pacman packages, own builds, system units and
+// kinds: the system half repository packages, own builds, system units and
 // groups; the user half AUR packages, user units, home directories, home
 // links and AppImages.
 const (
 	Pacman      = "pacman"
+	Apt         = "apt"
 	Local       = "local" // own builds from recipes
 	AUR         = "aur"
 	SystemUnits = "system-units"

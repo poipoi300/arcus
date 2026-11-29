@@ -64,33 +64,41 @@ func (a *app) cmdClean(args []string) (err error) {
 	return nil
 }
 
-// clean queries pacman and plans arcus clean.
+// clean queries the package manager and plans arcus clean.
 func (a *app) clean(in plan.Input) ([]plan.Step, error) {
 	var p plan.Installed
 	var err error
-	if p.All, err = system.Installed(); err != nil {
+	if p.All, err = a.packages.Installed(); err != nil {
 		return nil, err
 	}
-	if p.Explicit, err = system.Explicit(); err != nil {
+	if p.Explicit, err = a.packages.Explicit(); err != nil {
 		return nil, err
 	}
-	if p.Unrequired, err = system.Unrequired(); err != nil {
+	if p.Unrequired, err = a.packages.Unrequired(); err != nil {
 		return nil, err
 	}
-	return plan.Clean(in, p), nil
+	steps := plan.Clean(in, p)
+	for _, s := range steps {
+		if s.Op == plan.RemoveUnlisted {
+			if err := a.packages.CheckRemove(s.Names); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return steps, nil
 }
 
 // runClean carries out the steps of arcus clean, as root.
-func runClean(steps []plan.Step, r *system.Runner) error {
+func (a *app) runClean(steps []plan.Step, r *system.Runner) error {
 	for _, s := range steps {
 		var err error
 		switch s.Op {
 		case plan.MarkExplicit:
-			err = r.PacmanMark(true, s.Names)
+			err = a.packages.Mark(r, true, s.Names)
 		case plan.MarkDeps:
-			err = r.PacmanMark(false, s.Names)
+			err = a.packages.Mark(r, false, s.Names)
 		case plan.RemoveUnlisted:
-			err = r.PacmanRemove(s.Names)
+			err = a.packages.Remove(r, s.Names)
 		default:
 			err = fmt.Errorf("unknown clean step %q", s.Op)
 		}

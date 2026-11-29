@@ -25,6 +25,7 @@ const ManifestFile = "module.toml"
 
 var (
 	moduleNameRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+	aptNameRegex    = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]+$`)
 	// Arch package names: no leading hyphen or dot, so a name can never be
 	// read as an option by pacman or the AUR helper.
 	packageNameRegex = regexp.MustCompile(`^[a-zA-Z0-9@_+][a-zA-Z0-9@._+-]*$`)
@@ -42,6 +43,7 @@ var namePatterns = map[string]*regexp.Regexp{
 	"conflicts":       moduleNameRegex,
 	"groups":          groupNameRegex,
 	"packages.pacman": packageNameRegex,
+	"packages.apt":    aptNameRegex,
 	"packages.aur":    packageNameRegex,
 	"packages.local":  packageNameRegex,
 	"units.system":    unitNameRegex,
@@ -102,6 +104,7 @@ type Manifest struct {
 
 	Packages struct {
 		Pacman []string `toml:"pacman"`
+		Apt    []string `toml:"apt"`
 		AUR    []string `toml:"aur"`
 		Local  []string `toml:"local"` // own builds, from pkg/<name>/
 	} `toml:"packages"`
@@ -189,6 +192,7 @@ func (m *Module) validate() error {
 		{"conflicts", m.Conflicts},
 		{"groups", m.Groups},
 		{"packages.pacman", m.Packages.Pacman},
+		{"packages.apt", m.Packages.Apt},
 		{"packages.aur", m.Packages.AUR},
 		{"packages.local", m.Packages.Local},
 		{"units.system", m.Units.System},

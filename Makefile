@@ -1,4 +1,4 @@
-# arcus - install Arch Linux and manage it as layered modules.
+# arcus - manage Linux systems as layered modules.
 # See LICENSE file for copyright and license details.
 
 include config.mk
@@ -41,6 +41,10 @@ lint:
 		echo "lint: cmd/arcus must not depend on the TUI packages" >&2; exit 1; \
 	fi
 
+# Runs the manager in disposable Ubuntu and Debian containers. Needs Docker.
+apt-test: bin/arcus
+	test/apt/smoke.sh
+
 # Boots the Arch ISO in QEMU and runs arcus-install there.
 # Needs qemu-base and edk2-ovmf; the ISO is cached in ~/.cache/arcus/vm.
 # SCENARIOS picks them (default: check install luks bios; also: dot, matrix).
@@ -64,4 +68,4 @@ install: bin/arcus
 uninstall:
 	rm -f ${DESTDIR}${PREFIX}/bin/arcus
 
-.PHONY: all build release run test fmt lint vm-test vm-try clean install uninstall
+.PHONY: all build release run test fmt lint apt-test vm-test vm-try clean install uninstall

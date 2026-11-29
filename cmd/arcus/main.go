@@ -1,4 +1,4 @@
-// Command arcus manages an Arch Linux system as layered modules.
+// Command arcus manages a Linux system as layered modules.
 package main
 
 import (

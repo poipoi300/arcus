@@ -35,6 +35,11 @@ type Config struct {
 // Load reads path. A missing file gives the defaults. home expands a
 // leading "~/" in module_dirs.
 func Load(path, home string) (*Config, error) {
+	return LoadForHost(path, home, true)
+}
+
+// LoadForHost uses the protection defaults for the host's package manager.
+func LoadForHost(path, home string, arch bool) (*Config, error) {
 	c := &Config{}
 	md, err := toml.DecodeFile(path, c)
 	if err != nil && !errors.Is(err, iofs.ErrNotExist) {
@@ -54,7 +59,11 @@ func Load(path, home string) (*Config, error) {
 	if !slices.Contains(AURHelpers, c.AURHelper) {
 		return nil, fmt.Errorf("%s: aur_helper must be one of %s, got %q", path, strings.Join(AURHelpers, ", "), c.AURHelper)
 	}
-	for _, p := range slices.Concat(DefaultProtected, []string{c.AURHelper, c.AURHelper + "-bin"}) {
+	protected := []string{"apt", "dpkg", "sudo", "systemd"}
+	if arch {
+		protected = slices.Concat(DefaultProtected, []string{c.AURHelper, c.AURHelper + "-bin"})
+	}
+	for _, p := range protected {
 		if !slices.Contains(c.Protected, p) {
 			c.Protected = append(c.Protected, p)
 		}

@@ -13,6 +13,7 @@ import (
 	"github.com/grunclepug/arcus/internal/machine"
 	"github.com/grunclepug/arcus/internal/module"
 	"github.com/grunclepug/arcus/internal/plan"
+	"github.com/grunclepug/arcus/internal/state"
 	"github.com/grunclepug/arcus/internal/system"
 )
 
@@ -30,6 +31,8 @@ const unlistedHeader = `# Written by 'arcus new -unlisted' from what this machin
 // 'arcus new -unlisted' writes into a module.
 type unlisted struct {
 	pacman, aur  []string
+	apt          []string
+	aptHost      bool
 	system, user []string // units
 	groups       []string
 	leftOut      []string // names a manifest can't hold
@@ -37,35 +40,38 @@ type unlisted struct {
 }
 
 // unlisted collects what no module that's on lists: explicitly installed
-// packages, enabled system and user units and the user's groups, as doctor
-// reports them. Without a host file nothing is on.
+// packages, enabled system and user units and the user's groups. Without a
+// host file nothing is on.
 func (a *app) unlisted() (*unlisted, error) {
 	in, err := a.selectionOrNone()
 	if err != nil {
 		return nil, err
 	}
-	explicit, err := system.Explicit()
+	marks, err := a.packages.Explicit()
 	if err != nil {
 		return nil, fmt.Errorf("querying packages: %w", err)
 	}
-	foreign, err := system.Foreign()
-	if err != nil {
-		return nil, fmt.Errorf("querying packages: %w", err)
-	}
-	u := &unlisted{machineOn: slices.Contains(in.Desired, machine.Name)}
 	listed := in.Listed()
-	var pacman, aur []string
-	for _, n := range slices.Sorted(maps.Keys(explicit)) {
-		switch {
-		case listed[n]:
-		case foreign[n]:
-			aur = append(aur, n)
-		default:
-			pacman = append(pacman, n)
+	explicit := slices.DeleteFunc(slices.Sorted(maps.Keys(marks)), func(n string) bool { return listed[n] })
+	u := &unlisted{machineOn: slices.Contains(in.Desired, machine.Name), aptHost: in.RepositoryKind() == state.Apt}
+	if u.aptHost {
+		u.apt = u.valid("packages.apt", explicit)
+	} else {
+		foreign, err := system.Foreign()
+		if err != nil {
+			return nil, fmt.Errorf("querying packages: %w", err)
 		}
+		var pacman, aur []string
+		for _, n := range explicit {
+			if foreign[n] {
+				aur = append(aur, n)
+			} else {
+				pacman = append(pacman, n)
+			}
+		}
+		u.pacman = u.valid("packages.pacman", pacman)
+		u.aur = u.valid("packages.aur", aur)
 	}
-	u.pacman = u.valid("packages.pacman", pacman)
-	u.aur = u.valid("packages.aur", aur)
 
 	for _, user := range []bool{false, true} {
 		units, err := a.unlistedUnits(in, user)
@@ -106,7 +112,7 @@ func (u *unlisted) printLeftOut(w io.Writer) {
 }
 
 func (u *unlisted) empty() bool {
-	return len(u.pacman)+len(u.aur)+len(u.system)+len(u.user)+len(u.groups) == 0
+	return len(u.pacman)+len(u.aur)+len(u.apt)+len(u.system)+len(u.user)+len(u.groups) == 0
 }
 
 // manifest renders the module.toml, in the order of moduleTemplate. Names
@@ -125,7 +131,15 @@ func (u *unlisted) manifest() string {
 		b.WriteString("]")
 		return b.String()
 	}
-	return unlistedHeader + `description = "Taken over by arcus new -unlisted"
+	header := unlistedHeader
+	packages := "pacman = " + list(u.pacman) + "\naur    = " + list(u.aur) + "\nlocal  = []"
+	if u.aptHost {
+		header = `# Written by 'arcus new -unlisted'. Review this list before taking over
+# packages, units and groups. Turning the module off releases them.
+`
+		packages = "apt = " + list(u.apt)
+	}
+	return header + `description = "Taken over by arcus new -unlisted"
 category  = ""
 
 requires  = []
@@ -134,9 +148,7 @@ groups    = ` + list(u.groups) + `
 dirs      = []
 
 [packages]
-pacman = ` + list(u.pacman) + `
-aur    = ` + list(u.aur) + `
-local  = []
+` + packages + `
 
 [units]
 system = ` + list(u.system) + `

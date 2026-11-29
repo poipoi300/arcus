@@ -1,5 +1,5 @@
 // Package fake puts stand-ins for pacman, yay, paru, aurlock, makepkg,
-// systemctl, id and gpasswd on PATH for tests. They keep their "system" in
+// apt and dpkg, systemctl, id and gpasswd on PATH for tests. They keep their "system" in
 // text files in a temporary directory and log every call, so nothing real
 // is touched.
 package fake
@@ -370,6 +370,7 @@ func New(t *testing.T) *System {
 	scripts := map[string]string{
 		"pacman": pkgScript, "yay": pkgScript, "paru": pkgScript, "aurlock": pkgScript, "makepkg": makepkgScript,
 		"systemctl": systemctlScript, "id": idScript, "gpasswd": gpasswdScript,
+		"apt-cache": aptScript, "apt-get": aptScript, "apt-mark": aptScript, "dpkg": aptScript, "dpkg-query": aptScript,
 	}
 	for name, script := range scripts {
 		script = strings.ReplaceAll(script, "%DIR%", "'"+s.Dir+"'")

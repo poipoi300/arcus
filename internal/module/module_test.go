@@ -406,3 +406,11 @@ func TestRecipeHash(t *testing.T) {
 		t.Error("the executable bit must change the hash")
 	}
 }
+
+func TestAptPackageNames(t *testing.T) {
+	ok, bad := ValidNames("packages.apt", []string{"libstdc++6", "python3.13", "apt-utils", "Arch", "a", "-foo", "foo:amd64", "foo=1"})
+	if !slices.Equal(ok, []string{"libstdc++6", "python3.13", "apt-utils"}) ||
+		!slices.Equal(bad, []string{"Arch", "a", "-foo", "foo:amd64", "foo=1"}) {
+		t.Fatalf("apt names = %v, refused = %v", ok, bad)
+	}
+}

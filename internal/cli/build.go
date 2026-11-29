@@ -141,12 +141,12 @@ func (a *app) installLocal(st *state.State, steps []plan.Step, r *system.Runner,
 		}
 		files = append(files, file)
 	}
-	before, err := system.Installed()
+	before, err := a.packages.Installed()
 	if err != nil {
 		return err
 	}
 	runErr := r.PacmanInstallFiles(files)
-	after, err := system.Installed()
+	after, err := a.packages.Installed()
 	if err != nil {
 		return errors.Join(runErr, err)
 	}
