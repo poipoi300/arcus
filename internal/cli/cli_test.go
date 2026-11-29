@@ -708,6 +708,98 @@ func TestDoctorSudoListsARootOnlyDanglingBackup(t *testing.T) {
 	}
 }
 
+// doctor -sudo only reads: on an untouched system it creates no system
+// state directory or lock.
+func TestDoctorSudoCreatesNoSystemState(t *testing.T) {
+	e := newEnv(t)
+	must(t, os.MkdirAll(filepath.Dir(e.hostPath()), 0o755))
+	must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
+	dir := filepath.Join(e.root, "var", "lib", "arcus")
+	must(t, e.run("doctor", "-sudo"))
+	if _, err := os.Lstat(dir); !errors.Is(err, iofs.ErrNotExist) {
+		t.Fatalf("doctor -sudo created %s (%v)", dir, err)
+	}
+}
+
+// A root stage that fails fails doctor, even when nothing else is left.
+func TestDoctorFailsWhenTheRootStageFails(t *testing.T) {
+	refused := func(e *env, flag string) error {
+		e.out.Reset()
+		a := e.app("")
+		a.sudo = func([]string) error { return errors.New("simulated sudo refusal") }
+		return a.run([]string{"doctor", flag})
+	}
+	t.Run("doctor -sudo on a clean system", func(t *testing.T) {
+		e := newEnv(t)
+		must(t, os.MkdirAll(filepath.Dir(e.hostPath()), 0o755))
+		must(t, os.WriteFile(e.hostPath(), []byte("modules = []\n"), 0o644))
+		if err := refused(e, "-sudo"); err == nil || strings.Contains(e.out.String(), "No problems found") {
+			t.Fatalf("err = %v:\n%s", err, e.out.String())
+		}
+	})
+	t.Run("doctor -fix after repairing the user half", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("permission checks are bypassed as root")
+		}
+		e := newEnv(t)
+		must(t, os.WriteFile(filepath.Join(e.root, "etc", "locale.conf"), []byte("LANG=C\n"), 0o644))
+		e.module("base-cli", "", map[string]string{"system/etc/locale.conf": "LANG=en_US.UTF-8\n"})
+		must(t, e.run("on", "-y", "base-cli"))
+		e.module("orphan", "", map[string]string{"home/.orphan": "x"})
+		dirs := map[string]string{"orphan": filepath.Join(e.home, ".config", "arcus", "modules", "orphan")}
+		must(t, layer.NewHome(e.home, filepath.Join(e.home, ".local", "state", "arcus"), dirs).Activate(context.Background(), "orphan", nil))
+		backups := filepath.Join(e.root, "var", "lib", "arcus", "backups")
+		must(t, os.Chmod(backups, 0))
+		t.Cleanup(func() { _ = os.Chmod(backups, 0o700) })
+		if err := refused(e, "-fix"); err == nil {
+			t.Fatalf("doctor -fix exited zero:\n%s", e.out.String())
+		}
+	})
+}
+
+// doctor -fix repairs the system half and checks what is left in one root
+// stage, and counts root's findings, store included, in its summary.
+func TestDoctorFixCountsTheRootStage(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed as root")
+	}
+	e := newEnv(t)
+	must(t, os.WriteFile(filepath.Join(e.root, "etc", "locale.conf"), []byte("LANG=C\n"), 0o644))
+	e.module("base-cli", "", map[string]string{"system/etc/locale.conf": "LANG=en_US.UTF-8\n"})
+	must(t, e.run("on", "-y", "base-cli"))
+	e.module("orphan", "", map[string]string{"system/etc/orphan.conf": "x\n"})
+	dirs := map[string]string{
+		"base-cli": filepath.Join(e.home, ".config", "arcus", "modules", "base-cli"),
+		"orphan":   filepath.Join(e.home, ".config", "arcus", "modules", "orphan"),
+	}
+	must(t, layer.NewSystem(e.root, filepath.Join(e.root, "var", "lib", "arcus"), dirs).Activate(context.Background(), "orphan", []string{"base-cli"}))
+	backups := filepath.Join(e.root, "var", "lib", "arcus", "backups")
+	for _, name := range []string{"stray1.conf", "stray2.conf"} {
+		must(t, os.WriteFile(filepath.Join(backups, "orig", "etc", name), []byte(name), 0o600))
+	}
+	must(t, os.Chmod(backups, 0))
+	t.Cleanup(func() { _ = os.Chmod(backups, 0o700) })
+
+	var stages [][]string
+	e.out.Reset()
+	a := e.app("")
+	userSudo := a.sudo
+	a.sudo = func(args []string) error {
+		stages = append(stages, args)
+		must(t, os.Chmod(backups, 0o700))
+		defer func() { must(t, os.Chmod(backups, 0)) }()
+		return userSudo(args)
+	}
+	err := a.run([]string{"doctor", "-fix"})
+	out := e.out.String()
+	if err == nil || !strings.Contains(out, "3 problem(s), 1 fixed.") || !strings.Contains(err.Error(), "2 problem(s) need attention") {
+		t.Errorf("doctor -fix = %v:\n%s", err, out)
+	}
+	if len(stages) != 1 || slices.Contains(stages[0], "-audit") {
+		t.Errorf("root stages = %q, want one repair", stages)
+	}
+}
+
 func TestDoctor(t *testing.T) {
 	e := newEnv(t)
 	e.wlBase()

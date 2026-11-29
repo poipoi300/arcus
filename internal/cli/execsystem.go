@@ -86,25 +86,16 @@ func (a *app) execSystem(args []string) error {
 	}
 
 	h := a.systemHalf()
-	lock, err := h.lock(true)
+	// Only checking takes the shared lock, which creates nothing.
+	lock, err := h.lock(!(*doctor && *audit))
 	if err != nil {
 		return err
 	}
 	defer lock.Release()
 
 	switch {
-	case *doctor && *audit:
-		a.auditHalf(h, a.stdout, false) // under the lock taken above
-		return nil
 	case *doctor:
-		st, err := h.loadState()
-		if err != nil {
-			return err
-		}
-		r := &report{w: a.stdout, ctx: a.ctx}
-		fmt.Fprintln(a.stdout, "System half:")
-		a.doctorHalf(h, st, true, r)
-		return r.err()
+		return a.doctorRoot(h, !*audit)
 	case *writeMachine:
 		return a.writeMachine(*hash)
 	case *mv:

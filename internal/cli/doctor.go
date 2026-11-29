@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -36,13 +37,9 @@ type report struct {
 	unverified bool
 }
 
-// problemMark starts every problem line, which is how a root stage's
-// report is counted.
-const problemMark = "  ✗ "
-
 func (r *report) problem(format string, args ...any) {
 	r.issues++
-	fmt.Fprintf(r.w, problemMark+format+"\n", args...)
+	fmt.Fprintf(r.w, "  ✗ "+format+"\n", args...)
 }
 
 // fixable is a problem -fix has a repair for.
@@ -137,44 +134,35 @@ func (a *app) cmdDoctor(args []string) error {
 	}
 
 	// The system half is checked read-only first, without sudo. sudo is
-	// asked for to repair, and to check what only root can read, its backup
-	// store: with -sudo, or with -fix once the first check couldn't.
+	// asked for once, for the root stage: to repair, or to check what only
+	// root can read, its backup store (with -sudo, or with -fix once the
+	// first check couldn't). Its report replaces this one.
 	var buf bytes.Buffer
 	sr := a.auditHalf(a.systemHalf(), &buf, true)
-	rootCheck := *asRoot || o.fix && sr.unverified
-	systemLeft, systemFixed, sudoFailed := sr.issues, 0, false
-	if o.fix && sr.repairable > 0 {
-		err := a.begin()
-		if err == nil {
-			err = a.sudo([]string{"-doctor", "-home", a.paths.Home, "-config", a.paths.Config})
+	sys := tally{issues: sr.issues, left: sr.issues}
+	repair := o.fix && sr.repairable > 0
+	var sudoErr error
+	if repair || *asRoot || o.fix && sr.unverified {
+		if repair {
+			sudoErr = a.begin()
 		}
-		if err != nil {
-			sudoFailed = true
-			fmt.Fprintf(a.stdout, "    → system repairs incomplete: %v\n", err)
+		if sudoErr == nil {
+			var out string
+			var t *tally
+			if out, t, sudoErr = a.rootDoctor(repair); t != nil {
+				buf.Reset()
+				buf.WriteString(out)
+				sys = *t
+			}
 		}
-		after, left, err := a.systemAudit(rootCheck)
-		if err != nil {
-			sudoFailed = true
-			fmt.Fprintf(a.stdout, "    → checking the system half as root failed: %v\n", err)
+		if sudoErr != nil {
+			sudoErr = fmt.Errorf("running doctor as root failed: %w", sudoErr)
+			fmt.Fprintf(&buf, "    → %v\n", sudoErr)
 		}
-		if systemLeft = left; systemLeft > 0 {
-			fmt.Fprint(a.stdout, strings.Replace(after.String(), "System half:", "System half, what is left:", 1))
-		}
-		systemFixed = max(0, sr.issues-systemLeft)
-	} else if rootCheck {
-		out, n, err := a.rootAudit()
-		if err != nil {
-			sudoFailed = true
-			a.stdout.Write(buf.Bytes())
-			fmt.Fprintf(a.stdout, "    → checking the system half as root failed: %v\n", err)
-		} else {
-			a.stdout.Write(out.Bytes())
-			sr.issues, systemLeft = n, n
-		}
-	} else {
-		a.stdout.Write(buf.Bytes())
 	}
-	failed = ur.failures > 0 || sudoFailed
+	a.stdout.Write(buf.Bytes())
+	failErr := errors.Join(ur.err(), sudoErr)
+	failed = failErr != nil
 
 	r := &report{w: a.stdout}
 	fmt.Fprintln(a.stdout, "Host file:")
@@ -185,51 +173,77 @@ func (a *app) cmdDoctor(args []string) error {
 	fmt.Fprintln(a.stdout, "History:")
 	a.doctorHistory(r, unlocked)
 
-	issues := ur.issues + sr.issues + r.issues
-	left := userLeft + systemLeft + r.issues
+	issues := ur.issues + sys.issues + r.issues
+	left := userLeft + sys.left + r.issues
 	switch {
-	case issues == 0:
+	case issues == 0 && failErr == nil:
 		fmt.Fprintln(a.stdout, "\nNo problems found.")
-		return nil
 	case o.fix:
-		fmt.Fprintf(a.stdout, "\n%d problem(s), %d fixed.\n", issues, ur.fixed+systemFixed)
+		fmt.Fprintf(a.stdout, "\n%d problem(s), %d fixed.\n", issues, ur.fixed+sys.fixed)
 		if left > 0 {
-			return fmt.Errorf("%d problem(s) need attention", left)
+			failErr = errors.Join(fmt.Errorf("%d problem(s) need attention", left), failErr)
 		}
-		return nil
-	default:
+	case issues > 0:
 		fmt.Fprintf(a.stdout, "\n%d problem(s). 'arcus doctor -fix' applies the safe repairs.\n", issues)
-		return fmt.Errorf("doctor found %d problem(s)", issues)
+		failErr = errors.Join(fmt.Errorf("doctor found %d problem(s)", issues), failErr)
 	}
+	return failErr
 }
 
-// systemAudit checks the system half read-only, as root when asRoot is set
-// and otherwise as this user (falling back to that if sudo fails), and
-// returns the report and its problem count.
-func (a *app) systemAudit(asRoot bool) (*bytes.Buffer, int, error) {
-	var rootErr error
-	if asRoot {
-		out, n, err := a.rootAudit()
-		if err == nil {
-			return out, n, nil
-		}
-		rootErr = err
-	}
-	var buf bytes.Buffer
-	return &buf, a.auditHalf(a.systemHalf(), &buf, true).issues, rootErr
-}
+// tally counts a half's problems, the repairs that fixed one, and the
+// problems left after them.
+type tally struct{ issues, fixed, left int }
 
-// rootAudit checks the system half read-only as root, through the
-// exec-system doctor stage, and returns its report and problem count. The
-// report is captured to be counted; sudo asks for a password on the
-// terminal, not on standard output.
-func (a *app) rootAudit() (*bytes.Buffer, int, error) {
+// tallyMark starts the last line of the root stage's report, its tally.
+const tallyMark = "arcus doctor tally: "
+
+// rootDoctor runs the system half's doctor stage as root, which repairs it
+// when repair is set and otherwise only checks it, and returns its report
+// and tally, or a nil tally if the stage didn't get as far as reporting
+// one. The report is captured for its tally; sudo asks for a password on
+// the terminal, not on standard output.
+func (a *app) rootDoctor(repair bool) (string, *tally, error) {
 	var out bytes.Buffer
 	stdout := a.stdout
 	a.stdout = &out
 	defer func() { a.stdout = stdout }()
-	err := a.sudo([]string{"-doctor", "-audit", "-home", a.paths.Home, "-config", a.paths.Config})
-	return &out, strings.Count(out.String(), "\n"+problemMark), err
+	args := []string{"-doctor", "-home", a.paths.Home, "-config", a.paths.Config}
+	if !repair {
+		args = append(args, "-audit")
+	}
+	err := a.sudo(args)
+	report := out.String()
+	var t tally
+	i := strings.LastIndex(report, "\n"+tallyMark)
+	if i < 0 {
+		return report, nil, cmp.Or(err, errors.New("it reported no tally"))
+	}
+	if _, serr := fmt.Sscanf(report[i+1+len(tallyMark):], "%d %d %d", &t.issues, &t.fixed, &t.left); serr != nil {
+		return report, nil, cmp.Or(err, fmt.Errorf("reading its tally: %w", serr))
+	}
+	return report[:i+1], &t, err
+}
+
+// doctorRoot is the doctor stage exec-system runs as root under the system
+// half's lock: it checks h, repairs it when repair is set and then checks
+// what is left, and ends its report with the tally.
+func (a *app) doctorRoot(h *half, repair bool) error {
+	r := &report{w: a.stdout, ctx: a.ctx}
+	fmt.Fprintln(a.stdout, "System half:")
+	if st, err := h.loadState(); err != nil {
+		r.problem("%v", err)
+	} else {
+		a.doctorHalf(h, st, repair, r)
+	}
+	left := r.issues
+	if repair && r.repairable > 0 {
+		var after bytes.Buffer
+		if left = a.auditHalf(h, &after, false).issues; left > 0 {
+			fmt.Fprint(a.stdout, strings.Replace(after.String(), "System half:", "System half, what is left:", 1))
+		}
+	}
+	fmt.Fprintf(a.stdout, "%s%d %d %d\n", tallyMark, r.issues, r.fixed, left)
+	return r.err()
 }
 
 // auditHalf checks a half read-only into w, under its shared lock when
