@@ -4,6 +4,7 @@
 package layer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -677,40 +678,11 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 
 	// Pass 2: assign backup names avoiding planned hosts/ancestors, backups
 	// already referenced by ledgers on disk, and backups chosen earlier in this
-	// pass. Each of those backups is reserved as a file, which no later
-	// backup may need as a directory, and its directories as directories,
-	// which no later backup may take as its name: a backup missing from disk
-	// would otherwise come back as a directory holding another's.
-	backupFiles := map[string]bool{}
-	reserveBackup := func(backup string) {
-		backupFiles[backup] = true
-		reserved[backup] = true
-		for dir := filepath.Dir(backup); !reserved[dir] && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-			reserved[dir] = true
-		}
-	}
-	needAnyBackup := slices.ContainsFunc(candidates, func(c candidate) bool { return c.needBackup })
-	if needAnyBackup {
-		names, err := s.ListLedgers()
-		if err != nil {
+	// pass.
+	t := taken{paths: reserved, files: map[string]bool{}}
+	if slices.ContainsFunc(candidates, func(c candidate) bool { return c.needBackup }) {
+		if err := s.takeRecorded(t, false); err != nil {
 			return nil, err
-		}
-		for _, name := range names {
-			if name == HoldLedger {
-				continue
-			}
-			l, err := s.LoadLedger(name)
-			if err != nil {
-				return nil, err
-			}
-			if l == nil {
-				continue
-			}
-			for _, e := range l.Entries {
-				if e.Backup != "" {
-					reserveBackup(e.Backup)
-				}
-			}
 		}
 	}
 
@@ -729,7 +701,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 			if unprivSystemPreview && errors.Is(merr, iofs.ErrPermission) {
 				merr = nil // root can read what this preview can't
 			}
-			if base != sidecar && (dirIsFile(base, backupFiles) || merr != nil) {
+			if base != sidecar && (dirIsFile(base, t.files) || merr != nil) {
 				base = sidecar
 			}
 			backup, err := uniquePath(base, reserved)
@@ -742,11 +714,57 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 				return nil, err
 			}
 			e.Backup = backup
-			reserveBackup(backup)
+			t.file(backup)
 		}
 		plan[i] = e
 	}
 	return plan, nil
+}
+
+// taken holds the paths a pass that picks backup names avoids: every one in
+// paths, and the files among them also in files. A backup is reserved as a
+// file, which no later backup may need as a directory, and its directories
+// as directories, which no later backup may take as its name: a backup
+// missing from disk would otherwise come back as a directory holding
+// another's.
+type taken struct{ paths, files map[string]bool }
+
+func (t taken) file(path string) {
+	t.files[path] = true
+	t.paths[path] = true
+	for dir := filepath.Dir(path); !t.paths[dir] && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		t.paths[dir] = true
+	}
+}
+
+// takeRecorded reserves in t the backup every ledger on disk records, on
+// disk or not, and with hosts set its host too.
+func (s *Stacker) takeRecorded(t taken, hosts bool) error {
+	names, err := s.ListLedgers()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if name == HoldLedger {
+			continue
+		}
+		l, err := s.LoadLedger(name)
+		if err != nil {
+			return err
+		}
+		if l == nil {
+			continue
+		}
+		for _, e := range l.Entries {
+			if e.Backup != "" {
+				t.file(e.Backup)
+			}
+			if hosts {
+				t.file(e.Host)
+			}
+		}
+	}
+	return nil
 }
 
 // dirIsFile reports whether a directory path needs is one of files.
@@ -1487,103 +1505,146 @@ func verifyRenameDir(path string) error {
 }
 
 // CheckRename verifies that renaming oldName to newName in this half won't
-// follow a symlinked parent or hit a lookup error when relinking home links or
-// retagging other ledgers' backups. Mirrors Rename's early return when oldName
-// has no active layer in this half.
+// follow a symlinked parent, hit a lookup error or fail midway when
+// relinking home links or retagging other ledgers' backups. Mirrors Rename's
+// early return when oldName has no active layer in this half.
 func (s *Stacker) CheckRename(oldName, newName string, activeStack []string) error {
+	_, err := s.checkRename(oldName, newName, activeStack)
+	return err
+}
+
+// renamePlan is what renaming the layer l changes in one half: the backups
+// retagged, then the links of l's deployments.
+type renamePlan struct {
+	stack  []*Ledger
+	l      *Ledger
+	above  []*Ledger
+	retags []retag
+}
+
+// retag gives entry i of other, whose backup is named after the old
+// module, the new path fresh.
+type retag struct {
+	other *Ledger
+	i     int
+	fresh string
+}
+
+// checkRename plans the rename and checks every path the plan writes. The
+// plan is nil when oldName has no layer in this half.
+func (s *Stacker) checkRename(oldName, newName string, activeStack []string) (*renamePlan, error) {
 	stack, err := s.loadStack(activeStack)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	pos := slices.Index(activeStack, oldName)
 	if pos < 0 || stack[pos] == nil {
-		return nil
+		return nil, nil
 	}
-	l, above := stack[pos], stack[pos+1:]
+	p := &renamePlan{stack: stack, l: stack[pos], above: stack[pos+1:]}
+	if err := s.planRetags(p, oldName, newName); err != nil {
+		return nil, err
+	}
 
 	var symlinkHits []symlinkHit
 	var lookupErrs []string
-	for i, e := range l.Entries {
-		if e.Kind != KindLink {
+	check := func(err error) bool {
+		if err != nil {
+			lookupErrs = append(lookupErrs, err.Error())
+		}
+		return err != nil
+	}
+	linked := func(path string) bool {
+		hit, err := s.linkedParent(path)
+		if hit.dir != "" {
+			symlinkHits = append(symlinkHits, hit)
+		}
+		return hit.dir != "" || check(err)
+	}
+	fresh := map[string]string{}
+	for _, r := range p.retags {
+		e := r.other.Entries[r.i]
+		fresh[e.Backup] = r.fresh
+		if linked(e.Backup) {
 			continue
 		}
-		if dir, perr := s.parentLink(e.Host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
-			continue
-		} else if perr != nil {
-			lookupErrs = append(lookupErrs, perr.Error())
+		info, err := os.Lstat(e.Backup)
+		if isAbsent(err) {
+			continue // only the ledger changes
+		}
+		if check(err) {
 			continue
 		}
-		st, perr := s.planStep(l, i, above)
-		if perr != nil {
-			lookupErrs = append(lookupErrs, perr.Error())
+		if info.IsDir() {
+			check(fmt.Errorf("cannot rename %q: it is a directory, and arcus only ever backs up files", e.Backup))
 			continue
 		}
-		if st.loc != "" && st.remove {
-			if werr := verifyRenameDir(st.loc); werr != nil {
-				lookupErrs = append(lookupErrs, werr.Error())
-			}
-			if _, uerr := uniquePath(st.loc+".arcus-tmp", nil); uerr != nil {
-				lookupErrs = append(lookupErrs, uerr.Error())
+		// The backup gains its new name in fresh's directory, which may
+		// be beside the host when the store can't take it, before it
+		// leaves its own. Across mounts it is copied, through a temp name.
+		if linked(r.fresh) || check(verifyRenameDir(e.Backup)) || check(verifyRenameDir(r.fresh)) || check(nameFits(r.fresh)) {
+			continue
+		}
+		if cross, err := crossMount(filepath.Dir(e.Backup), existingDir(filepath.Dir(r.fresh))); !check(err) && cross {
+			check(nameFits(r.fresh + ".arcus-tmp"))
+			if err := copyable(e.Backup, info); err != nil {
+				check(fmt.Errorf("cannot move %s to %s: %w", e.Backup, r.fresh, err))
 			}
 		}
 	}
-	for _, other := range stack {
-		if other == nil || other == l {
+	for i, e := range p.l.Entries {
+		if e.Kind != KindLink || linked(e.Host) {
 			continue
 		}
-		for _, e := range other.Entries {
-			if !s.taggedBy(e, oldName) {
-				continue
-			}
-			if dir, perr := s.parentLink(e.Backup); dir != "" {
-				symlinkHits = append(symlinkHits, symlinkHit{dir, e.Backup})
-				continue
-			} else if perr != nil {
-				lookupErrs = append(lookupErrs, perr.Error())
-				continue
-			}
-			backupExists, berr := statExists(e.Backup)
-			if berr != nil {
-				lookupErrs = append(lookupErrs, fmt.Sprintf("inspecting backup %s: %v", e.Backup, berr))
-				continue
-			}
-			fresh, uerr := s.retagged(e, newName)
-			if uerr != nil {
-				lookupErrs = append(lookupErrs, uerr.Error())
-				continue
-			}
-			if !backupExists {
-				continue // only the ledger changes
-			}
-			// The backup gains its new name in fresh's directory, which
-			// may be beside the host when the store is blocked, before it
-			// leaves its own.
-			if hit, perr := s.linkedParent(fresh); hit.dir != "" {
-				symlinkHits = append(symlinkHits, hit)
-				continue
-			} else if perr != nil {
-				lookupErrs = append(lookupErrs, perr.Error())
-				continue
-			}
-			for _, path := range []string{e.Backup, fresh} {
-				if werr := verifyRenameDir(path); werr != nil {
-					lookupErrs = append(lookupErrs, werr.Error())
-				}
-			}
-			// A lower layer's link is relinked at fresh, through a temp
-			// name beside it, which must fit NAME_MAX too.
-			if _, terr := uniquePath(fresh+".arcus-tmp", nil); terr != nil {
-				lookupErrs = append(lookupErrs, terr.Error())
-			}
-			if merr := movable(e.Backup, filepath.Dir(e.Backup), existingDir(filepath.Dir(fresh))); merr != nil {
-				lookupErrs = append(lookupErrs, fmt.Sprintf("cannot move %s to %s: %v", e.Backup, fresh, merr))
-			}
+		st, err := s.planStep(p.l, i, p.above)
+		if check(err) || st.loc == "" || !st.remove {
+			continue
+		}
+		// The link is replaced through a temp name beside it, where its
+		// backup is retagged to if it is one.
+		loc := cmp.Or(fresh[st.loc], st.loc)
+		if !linked(loc) && !check(verifyRenameDir(loc)) {
+			check(nameFits(loc + ".arcus-tmp"))
 		}
 	}
 	if len(symlinkHits) > 0 || len(lookupErrs) > 0 {
 		all := append(formatSymlinkGroups(symlinkHits, teardownSymlinkAdvice), dedupeStrings(lookupErrs)...)
-		return fmt.Errorf("cannot rename %q, nothing was changed in its %s files:\n  %s", oldName, s.Subdir, strings.Join(all, "\n  "))
+		return nil, fmt.Errorf("cannot rename %q, nothing was changed in its %s files:\n  %s", oldName, s.Subdir, strings.Join(all, "\n  "))
+	}
+	return p, nil
+}
+
+// planRetags picks the new path of every backup in the stack named after
+// oldName (taggedBy), in the same form: in the store for newName, unless
+// storeOr keeps it beside the host or a path picked before it is a file
+// where it needs a directory, or beside the host. It avoids every Host and
+// Backup a ledger records, on disk or not, and the paths picked before it.
+func (s *Stacker) planRetags(p *renamePlan, oldName, newName string) error {
+	t := taken{paths: map[string]bool{}, files: map[string]bool{}}
+	if err := s.takeRecorded(t, true); err != nil {
+		return err
+	}
+	for _, other := range p.stack {
+		if other == nil || other == p.l {
+			continue
+		}
+		for i, e := range other.Entries {
+			if !s.taggedBy(e, oldName) {
+				continue
+			}
+			base := e.Host + "." + newName
+			if s.BackupTag(e.Backup) != "" {
+				if store := s.storeOr(s.backupPath(e.Host, newName), base); !dirIsFile(store, t.files) {
+					base = store
+				}
+			}
+			fresh, err := uniquePath(base, t.paths)
+			if err != nil {
+				return err
+			}
+			t.file(fresh)
+			p.retags = append(p.retags, retag{other, i, fresh})
+		}
 	}
 	return nil
 }
@@ -1599,33 +1660,15 @@ func (s *Stacker) taggedBy(e Entry, module string) bool {
 	return ok && backupTag(tag) == module
 }
 
-// retagged returns the free path a backup taggedBy the old name moves to for
-// newName, in the same form: the store, unless storeOr keeps it beside the
-// host, or a sidecar.
-func (s *Stacker) retagged(e Entry, newName string) (string, error) {
-	sidecar := e.Host + "." + newName
-	if s.BackupTag(e.Backup) != "" {
-		return uniquePath(s.storeOr(s.backupPath(e.Host, newName), sidecar), nil)
-	}
-	return uniquePath(sidecar, nil)
-}
-
 // Rename moves a layer's ledger and live symlinks from oldName to newName
 // with module directory moving from oldDir to newDir. activeStack uses the old
 // name.
 func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []string) error {
-	if err := s.CheckRename(oldName, newName, activeStack); err != nil {
+	p, err := s.checkRename(oldName, newName, activeStack)
+	if err != nil || p == nil {
 		return err
 	}
-	stack, err := s.loadStack(activeStack)
-	if err != nil {
-		return err
-	}
-	pos := slices.Index(activeStack, oldName)
-	if pos < 0 || stack[pos] == nil {
-		return nil
-	}
-	l, above := stack[pos], stack[pos+1:]
+	l, above := p.l, p.above
 
 	// Backups named after the old module are renamed so on-disk tags stay
 	// truthful. Each gains its new name, the ledger records it, and only then
@@ -1634,39 +1677,33 @@ func (s *Stacker) Rename(oldName, newName, oldDir, newDir string, activeStack []
 	// lists). This comes first, so a failure leaves the layer's own ledger
 	// and links as they were; relinking below finds the new names through
 	// the same ledgers.
-	for _, other := range stack {
-		if other == nil || other == l {
-			continue
+	for _, r := range p.retags {
+		e := &r.other.Entries[r.i]
+		backupExists, err := statExists(e.Backup)
+		if err != nil {
+			return fmt.Errorf("checking backup %q: %w", e.Backup, err)
 		}
-		for i := range other.Entries {
-			e := &other.Entries[i]
-			if !s.taggedBy(*e, oldName) {
-				continue
+		var copied os.FileInfo
+		if backupExists {
+			if copied, err = s.linkIn(e.Backup, r.fresh); err != nil {
+				return fmt.Errorf("renaming backup %q: %w", e.Backup, err)
 			}
-			fresh, err := s.retagged(*e, newName)
-			if err != nil {
-				return err
-			}
-			backupExists, err := statExists(e.Backup)
-			if err != nil {
-				return fmt.Errorf("checking backup %q: %w", e.Backup, err)
-			}
-			if backupExists {
-				if err := s.linkIn(e.Backup, fresh); err != nil {
-					return fmt.Errorf("renaming backup %q: %w", e.Backup, err)
+		}
+		old := e.Backup
+		e.Backup = r.fresh
+		if err := s.saveLedger(r.other); err != nil {
+			return err
+		}
+		if backupExists {
+			if copied != nil {
+				if err := unchanged(old, r.fresh, copied); err != nil {
+					return err
 				}
 			}
-			old := e.Backup
-			e.Backup = fresh
-			if err := s.saveLedger(other); err != nil {
-				return err
+			if err := removeDurable(old); err != nil {
+				return fmt.Errorf("removing the old name %q of backup %q: %w", old, r.fresh, err)
 			}
-			if backupExists {
-				if err := removeDurable(old); err != nil {
-					return fmt.Errorf("removing the old name %q of backup %q: %w", old, fresh, err)
-				}
-				s.pruneStore(old)
-			}
+			s.pruneStore(old)
 		}
 	}
 

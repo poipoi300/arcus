@@ -999,6 +999,32 @@ func TestCopyDurableNeverReplaces(t *testing.T) {
 	}
 }
 
+// A retag across filesystems copies the backup to its new name. An edit of
+// the backup during the copy stays at the old name, which isn't removed.
+func TestRetagKeepsABackupEditedDuringTheCopy(t *testing.T) {
+	sb := newSandbox(t, halves[1])
+	sb.moduleFile("a", "f", "A")
+	sb.moduleFile("b", "f", "B")
+	must(t, sb.activate("a"))
+	must(t, sb.activate("b"))
+	lb, err := sb.s.LoadLedger("b")
+	must(t, err)
+	old := lb.Entries[0].Backup
+	copyMoves(t, true)
+	syncCopyDir = func(path string) error {
+		must(t, os.WriteFile(old, []byte("EDITED"), 0o644))
+		return syncDir(path)
+	}
+	t.Cleanup(func() { syncCopyDir = syncDir })
+
+	if err := sb.s.Rename("a", "c", sb.s.Dirs["a"], filepath.Join(sb.profDir, "c"), sb.stack); !errors.Is(err, errChangedDuringMove) {
+		t.Fatalf("Rename = %v, want errChangedDuringMove", err)
+	}
+	if data, err := os.ReadFile(old); err != nil || string(data) != "EDITED" {
+		t.Errorf("the edited backup: %q, %v", data, err)
+	}
+}
+
 // An edit saved to the source after it was copied, before it is removed,
 // fails the move and keeps both: the source with the edit, the copy without.
 func TestMoveKeepsASourceEditedDuringTheCopy(t *testing.T) {
@@ -1551,6 +1577,41 @@ func TestNothingIsDoneThroughASymlinkedStoreDirectory(t *testing.T) {
 			}
 		})
 	})
+	t.Run("rename retried after a partial one", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("permission checks are bypassed as root")
+		}
+		// The first try retags b's backup, holding a's link, to
+		// backups/c and fails to remove its old name; the retry relinks
+		// a's link at the new name.
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("a", "sub/f", "from a")
+		sb.moduleFile("b", "sub/f", "from b")
+		must(t, sb.activate("a"))
+		must(t, sb.activate("b"))
+		oldSub := filepath.Join(sb.s.StateDir, "backups", "a", "etc", "sub")
+		sb.s.saveHook = func(module string) error {
+			if module == "b" {
+				sb.s.saveHook = nil
+				must(t, os.Chmod(oldSub, 0o500))
+			}
+			return nil
+		}
+		t.Cleanup(func() { _ = os.Chmod(oldSub, 0o700) })
+		newDir := filepath.Join(sb.profDir, "c")
+		if err := sb.s.Rename("a", "c", sb.s.Dirs["a"], newDir, sb.stack); err == nil {
+			t.Fatal("setup: the first rename went through")
+		}
+		must(t, os.Chmod(oldSub, 0o700))
+		// Through the link, a's link looks untouched.
+		sub, victim := filepath.Join(sb.s.StateDir, "backups", "c", "etc", "sub"), filepath.Join(sb.root, "victim")
+		must(t, os.Rename(sub, victim))
+		must(t, os.Symlink(victim, sub))
+		before := sb.snapDir(victim)
+
+		wantSymlinkRefusal(t, sb.s.Rename("a", "c", sb.s.Dirs["a"], newDir, sb.stack))
+		assertSame(t, before, sb.snapDir(victim))
+	})
 }
 
 // A rename retags another layer's backups one at a time, and each keeps its
@@ -1642,6 +1703,12 @@ func TestRenameChecksEveryRetagDestination(t *testing.T) {
 			blockStore(t, sb)
 			sb.moveAndLink("sub", filepath.Join(sb.root, "outside"))
 		}, "is a symlink"},
+		{"directory at a backup path", func(t *testing.T, sb *sandbox) {
+			lb, err := sb.s.LoadLedger("b")
+			must(t, err)
+			must(t, os.Remove(lb.Entries[1].Backup))
+			must(t, os.Mkdir(lb.Entries[1].Backup, 0o700))
+		}, "is a directory"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1742,21 +1809,49 @@ func TestAuditOfAnInterruptedCopyWithAnUnreadableStore(t *testing.T) {
 
 // Retagging comes before relinking, so a lower layer's link is relinked at
 // its backup's new name. CheckRename makes sure the temp name beside it
-// fits NAME_MAX there too, where the new tag is longer than the old.
+// fits NAME_MAX there too, where the new tag is longer than the old, even
+// in a directory yet to be created. A retag by hard link uses no temp name,
+// and none is checked.
 func TestRenameChecksTheRelinkAtTheNewBackupName(t *testing.T) {
-	sb := newSandbox(t, halves[0])
+	wantTooLong := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil || !errors.Is(err, syscall.ENAMETOOLONG) && !strings.Contains(err.Error(), "file name too long") {
+			t.Fatalf("CheckRename = %v, want the overlong temp name refused", err)
+		}
+	}
 	// 240 bytes: ".a.arcus-tmp" fits (252), ".abcdefg.arcus-tmp" doesn't (258).
 	longName := strings.Repeat("x", 240)
-	sb.moduleFile("a", longName, "from a")
-	sb.moduleFile("top", longName, "from top")
-	must(t, sb.activate("a"))
-	must(t, sb.activate("top"))
-	sb.legacy("top", "a")
-
-	err := sb.s.CheckRename("a", "abcdefg", sb.stack)
-	if err == nil || !errors.Is(err, syscall.ENAMETOOLONG) && !strings.Contains(err.Error(), "file name too long") {
-		t.Fatalf("CheckRename = %v, want the overlong temp name refused", err)
-	}
+	t.Run("beside the host", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("a", longName, "from a")
+		sb.moduleFile("top", longName, "from top")
+		must(t, sb.activate("a"))
+		must(t, sb.activate("top"))
+		sb.legacy("top", "a")
+		wantTooLong(t, sb.s.CheckRename("a", "abcdefg", sb.stack))
+	})
+	t.Run("in a directory yet to be created", func(t *testing.T) {
+		sb := newSandbox(t, halves[0])
+		sb.moduleFile("a", "sub/"+longName, "from a")
+		sb.moduleFile("top", "sub/"+longName, "from top")
+		must(t, sb.activate("a"))
+		must(t, sb.activate("top"))
+		must(t, os.WriteFile(filepath.Join(sb.s.StateDir, "backups", "abcdefg"), []byte("in the way"), 0o600))
+		must(t, os.RemoveAll(filepath.Join(sb.host, "sub")))
+		wantTooLong(t, sb.s.CheckRename("a", "abcdefg", sb.stack))
+	})
+	t.Run("hard link only", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
+		file, newName := strings.Repeat("x", 222), strings.Repeat("c", 25)
+		for _, m := range []string{"a", "b"} {
+			sb.moduleFile(m, file, m)
+			must(t, sb.activate(m))
+		}
+		must(t, os.WriteFile(filepath.Join(sb.s.StateDir, "backups", newName), []byte("in the way"), 0o600))
+		if err := sb.s.CheckRename("a", newName, sb.stack); err != nil {
+			t.Fatalf("CheckRename refused a %d-byte name nothing adds to: %v", len(file)+1+len(newName), err)
+		}
+	})
 }
 
 // The system half's store is root-only, and the user previews that half
@@ -1907,5 +2002,82 @@ func TestAuditReportsWhatTeardownRefuses(t *testing.T) {
 		setXattr(t, filepath.Join(sb.s.StateDir, "backups", "orig", "etc", "foo"))
 		copyMoves(t, true)
 		agree(t, sb, "p")
+	})
+}
+
+// A rename picks every retagged backup's new path in one pass, avoiding
+// the paths ledgers record, on disk or not, and those it picked earlier:
+// no two ledgers come to share a backup, none lands on another layer's
+// host path, and CheckRename checks the sidecar a path picked earlier
+// sends a backup to.
+func TestRetagPlansEveryPathOnce(t *testing.T) {
+	rename := func(sb *sandbox) error {
+		if err := sb.s.CheckRename("a", "c", sb.stack); err != nil {
+			return err
+		}
+		if err := sb.s.Rename("a", "c", sb.s.Dirs["a"], filepath.Join(sb.profDir, "c"), sb.stack); err != nil {
+			return err
+		}
+		sb.stack[slices.Index(sb.stack, "a")] = "c"
+		return nil
+	}
+	block := func(sb *sandbox, rel string) {
+		path := filepath.Join(sb.s.StateDir, "backups", rel)
+		must(sb.t, os.MkdirAll(filepath.Dir(path), 0o700))
+		must(sb.t, os.WriteFile(path, []byte("in the way"), 0o600))
+	}
+	t.Run("a recorded backup that is missing", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
+		sb.moduleFile("a", "f", "A f")
+		sb.moduleFile("a", "f.1", "A f.1")
+		sb.moduleFile("b", "f", "B f")
+		sb.moduleFile("d", "f.1", "D f.1")
+		for _, m := range []string{"a", "b", "d"} {
+			must(t, sb.activate(m))
+		}
+		lb, err := sb.s.LoadLedger("b")
+		must(t, err)
+		must(t, os.Remove(lb.Entries[0].Backup))
+		block(sb, "c/etc/f")
+
+		must(t, rename(sb))
+		must(t, sb.deactivate("b", false))
+		must(t, sb.deactivate("d", false))
+		if got := sb.read("f.1"); got != "A f.1" {
+			t.Errorf("f.1 = %q, want a's file back", got)
+		}
+	})
+	t.Run("another layer's missing host path", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
+		sb.moduleFile("a", "f", "SHARED")
+		sb.moduleFile("b", "f", "B")
+		sb.moduleFile("d", "f.c", "SHARED")
+		for _, m := range []string{"a", "b", "d"} {
+			must(t, sb.activate(m))
+		}
+		must(t, os.Remove(filepath.Join(sb.host, "f.c")))
+		block(sb, "c")
+
+		must(t, rename(sb))
+		must(t, sb.deactivate("d", false))
+		must(t, sb.deactivate("b", false))
+		if got := sb.read("f"); got != "SHARED" {
+			t.Errorf("f = %q, want a's file back", got)
+		}
+	})
+	t.Run("a directory a path picked earlier takes", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
+		for _, m := range []string{"a", "b"} {
+			sb.moduleFile(m, "f", m+" f")
+			sb.moduleFile(m, "f.1/rc", m+" rc")
+			must(t, sb.activate(m))
+		}
+		block(sb, "c/etc/f")
+		outside := filepath.Join(sb.root, "outside")
+		sb.moveAndLink("f.1", outside)
+		before := sb.snapDir(outside)
+
+		wantSymlinkRefusal(t, rename(sb))
+		assertSame(t, before, sb.snapDir(outside))
 	})
 }

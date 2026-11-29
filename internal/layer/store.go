@@ -78,23 +78,24 @@ func (s *Stacker) moveIn(from, to string, journal func(copying bool) error) erro
 // from in place for the caller to remove once a ledger records to. A hard
 // link keeps the file itself. Across filesystems, or where the kernel
 // refuses to link a file this process doesn't own (fs.protected_hardlinks),
-// it is copied, which CheckRename has made sure is possible.
-func (s *Stacker) linkIn(from, to string) error {
+// it is copied, which CheckRename has made sure is possible; then it returns
+// the state of from that was copied, which from must still be in when the
+// caller removes it (unchanged).
+func (s *Stacker) linkIn(from, to string) (os.FileInfo, error) {
 	if err := s.mkdirAllDurable(filepath.Dir(to)); err != nil {
-		return err
+		return nil, err
 	}
 	err := error(syscall.EXDEV)
 	if !forceExdev || filepath.Dir(from) == filepath.Dir(to) {
 		err = os.Link(from, to)
 	}
 	if errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.EPERM) {
-		_, err = copyDurable(from, to)
-		return err
+		return copyDurable(from, to)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return atomicfile.SyncDir(filepath.Dir(to))
+	return nil, atomicfile.SyncDir(filepath.Dir(to))
 }
 
 // restoredDirMode is the mode of a directory beside a host that a restore,

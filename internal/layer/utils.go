@@ -425,8 +425,8 @@ func moveDurable(from, to string, journal func(copying bool) error) error {
 	if afterCopy != nil {
 		afterCopy()
 	}
-	if now, err := os.Lstat(from); err != nil || !sameFile(copied, now) {
-		return fmt.Errorf("moving %q to %q: %w; both are kept", from, to, errors.Join(errChangedDuringMove, err))
+	if err := unchanged(from, to, copied); err != nil {
+		return err
 	}
 	if err := removeDurable(from); err != nil {
 		return err
@@ -513,6 +513,31 @@ func syncfs(fd uintptr) error {
 // errChangedDuringMove is returned when the source of a copying move
 // changed after the copy began, as the user saving a file arcus moves.
 var errChangedDuringMove = errors.New("it changed while it was being copied")
+
+// unchanged returns errChangedDuringMove, both files being kept, unless
+// from is still in the state copied, in which it was copied to to. It comes
+// right before from is removed.
+func unchanged(from, to string, copied os.FileInfo) error {
+	if now, err := os.Lstat(from); err != nil || !sameFile(copied, now) {
+		return fmt.Errorf("moving %q to %q: %w; both are kept", from, to, errors.Join(errChangedDuringMove, err))
+	}
+	return nil
+}
+
+// nameFits returns an error wrapping ENAMETOOLONG if the last element of
+// path is longer than its filesystem allows, which looking path up can't
+// tell while its directory is yet to be created.
+func nameFits(path string) error {
+	dir := existingDir(filepath.Dir(path))
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err != nil {
+		return fmt.Errorf("inspecting %s: %w", dir, err)
+	}
+	if int64(len(filepath.Base(path))) > int64(fs.Namelen) {
+		return &os.PathError{Op: "naming", Path: path, Err: syscall.ENAMETOOLONG}
+	}
+	return nil
+}
 
 // sameFile reports whether a and b are the same inode in the same state:
 // any write, chmod, chown or replacement in between changes the inode,
