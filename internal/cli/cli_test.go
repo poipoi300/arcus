@@ -785,6 +785,33 @@ func TestDoctorSudoCreatesNoSystemState(t *testing.T) {
 	}
 }
 
+// doctor -fix -sudo repairs as root only when there is a repair or the
+// check without root couldn't read the half. Otherwise, even with a problem
+// it can't repair, root only checks: no system state, nothing recorded.
+func TestDoctorFixSudoWithNothingToRepairOnlyChecks(t *testing.T) {
+	t.Run("clean", func(t *testing.T) {
+		e := histEnv(t)
+		e.module("a", "", map[string]string{"home/.a": "a"})
+		must(t, e.run("on", "-y", "a"))
+		must(t, e.run("doctor", "-fix", "-sudo"))
+		dir := filepath.Join(e.root, "var", "lib", "arcus")
+		if _, err := os.Lstat(dir); !errors.Is(err, iofs.ErrNotExist) {
+			t.Errorf("doctor -fix -sudo created %s (%v)", dir, err)
+		}
+		e.wantSubjects("on -y a")
+	})
+	t.Run("an edited system file", func(t *testing.T) {
+		e := histEnv(t)
+		e.module("p", "", map[string]string{"system/etc/p.conf": "AAAA"})
+		must(t, e.run("on", "-y", "p"))
+		must(t, os.WriteFile(filepath.Join(e.root, "etc", "p.conf"), []byte("BBBB"), 0o644))
+		if err := e.run("doctor", "-fix", "-sudo"); err == nil {
+			t.Error("doctor -fix -sudo with an edited file succeeded")
+		}
+		e.wantSubjects("on -y p")
+	})
+}
+
 // A root stage that fails fails doctor, even when nothing else is left.
 func TestDoctorFailsWhenTheRootStageFails(t *testing.T) {
 	refused := func(e *env, flag string) error {

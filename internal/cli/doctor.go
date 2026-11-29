@@ -33,13 +33,22 @@ type report struct {
 	beforeRepair func()
 	// ctx stops the repairs not yet started when it is cancelled.
 	ctx context.Context
-	// unverified is set when the half's backup store couldn't be read.
-	unverified bool
+	// unverified is set when the half's backup store couldn't be read,
+	// hidden when a permission error kept the check from the rest of the
+	// half, its lock, state or ledgers, which may hide a repair.
+	unverified, hidden bool
 }
 
 func (r *report) problem(format string, args ...any) {
 	r.issues++
 	fmt.Fprintf(r.w, "  ✗ "+format+"\n", args...)
+}
+
+// unchecked is a problem from err, which kept the check from part of the
+// half.
+func (r *report) unchecked(err error) {
+	r.hidden = r.hidden || errors.Is(err, iofs.ErrPermission)
+	r.problem("%v", err)
 }
 
 // fixable is a problem -fix has a repair for.
@@ -137,11 +146,12 @@ func (a *app) cmdDoctor(args []string) error {
 	// asked for once, for the root stage: to repair, or to check what only
 	// root can read, its backup store (with -sudo, or with -fix once the
 	// first check couldn't). Its report replaces this one. With -fix -sudo
-	// it repairs: root may find what this check couldn't read.
+	// it repairs when this check couldn't read the rest of the half: root
+	// may find a repair there.
 	var buf bytes.Buffer
 	sr := a.auditHalf(a.systemHalf(), &buf, true)
 	sys := tally{issues: sr.issues, left: sr.issues}
-	repair := o.fix && (sr.repairable > 0 || *asRoot)
+	repair := o.fix && (sr.repairable > 0 || *asRoot && sr.hidden)
 	var sudoErr error
 	if repair || *asRoot || o.fix && sr.unverified {
 		if repair {
@@ -255,13 +265,13 @@ func (a *app) auditHalf(h *half, w io.Writer, lock bool) *report {
 	if lock {
 		l, err := h.lock(false)
 		if err != nil {
-			r.problem("%v", err)
+			r.unchecked(err)
 			return r
 		}
 		defer l.Release()
 	}
 	if st, err := h.loadState(); err != nil {
-		r.problem("%v", err)
+		r.unchecked(err)
 	} else {
 		a.doctorHalf(h, st, false, r)
 	}
@@ -570,7 +580,7 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 
 	ledgers, err := h.layer.ListLedgers()
 	if err != nil {
-		r.problem("%v", err)
+		r.unchecked(err)
 		return
 	}
 	// The hold goes first: a turn-off finished before it would find a held
@@ -591,7 +601,7 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		}
 		l, err := h.layer.LoadLedger(name)
 		if err != nil {
-			r.problem("%v", err)
+			r.unchecked(err)
 			continue
 		}
 		switch on := slices.Contains(st.Modules, name); {
@@ -671,7 +681,7 @@ func (a *app) doctorHalf(h *half, st *state.State, fix bool, r *report) {
 		}
 		present, err := a.present(kind)
 		if err != nil {
-			r.problem("querying %s: %v", kind, err)
+			r.unchecked(fmt.Errorf("querying %s: %w", kind, err))
 			continue
 		}
 		if gone := st.Clone().Prune(kind, present); len(gone) > 0 {
