@@ -583,7 +583,7 @@ func (s *Stacker) planActivation(module string, below []*Ledger, checkAccess boo
 
 	// Non-root previews of the system half cannot inspect root-only
 	// directories such as /etc/sudoers.d; root checks strictly in exec-system.
-	unprivSystemPreview := !checkAccess && s.Copy && os.Geteuid() != 0
+	unprivSystemPreview := !checkAccess && s.unprivSystem()
 
 	type candidate struct {
 		entry      Entry
@@ -828,10 +828,22 @@ func (s *Stacker) auditStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 }
 
 // hiddenInStore reports whether err, from looking up path, only means that
-// this process can't read the backup store, which Audit makes up for.
+// this process can't read the system half's root-only backup store, which
+// Audit makes up for. The home half's store is the user's own: a permission
+// error there is a problem like any other.
 func (s *Stacker) hiddenInStore(path string, err error) bool {
-	return s.BackupTag(path) != "" && errors.Is(err, iofs.ErrPermission)
+	return s.unprivSystem() && s.BackupTag(path) != "" && errors.Is(err, iofs.ErrPermission)
 }
+
+// unreadableInStore is hiddenInStore for a path not looked up yet.
+func (s *Stacker) unreadableInStore(path string) bool {
+	_, err := os.Lstat(path)
+	return s.hiddenInStore(path, err)
+}
+
+// unprivSystem reports whether this process is a non-root reader of the
+// system half, which root-only paths may be hidden from.
+func (s *Stacker) unprivSystem() bool { return s.Copy && os.Geteuid() != 0 }
 
 func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(string) (bool, error)) (step, error) {
 	e := l.Entries[idx]

@@ -1844,6 +1844,24 @@ func TestAuditReportsWhatTeardownRefuses(t *testing.T) {
 		copyMoves(t, true)
 		agree(t, sb, "p")
 	})
+	// Only the system half's store is root's: the user's own store, unreadable,
+	// is a problem doctor reports rather than one it leaves to sudo.
+	for _, dir := range []string{"backups", "backups/orig/etc"} {
+		t.Run("unreadable home store: "+dir, func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root bypasses directory permissions")
+			}
+			sb := newSandbox(t, halves[0])
+			original(t, sb)
+			path := filepath.Join(sb.s.StateDir, dir)
+			must(t, os.Chmod(path, 0))
+			t.Cleanup(func() { _ = os.Chmod(path, 0o700) })
+			agree(t, sb, "p")
+			if _, err := sb.s.DanglingBackups(); err == nil || errors.Is(err, ErrStoreUnreadable) {
+				t.Errorf("DanglingBackups = %v, want a plain error", err)
+			}
+		})
+	}
 }
 
 // A rename picks every retagged backup's new path in one pass, avoiding

@@ -780,12 +780,14 @@ func TestRenameRelinksAndRetagsBackups(t *testing.T) {
 // is gone. Doctor reads the system half without privileges; the store is
 // mode 0700, so stat and walk fail with EACCES. That must not be reported
 // as a missing file. A file that is actually gone, in a store this process
-// can read, still is.
+// can read, still is. The home half's store is the user's own, and
+// TestAuditReportsWhatTeardownRefuses covers it unreadable.
 func TestUnreadableBackupStoreIsNotMissing(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permission checks are bypassed as root")
 	}
-	eachHalf(t, func(t *testing.T, sb *sandbox) {
+	t.Run("system", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
 		sb.hostFile("locale.conf", "LANG=C\n")
 		sb.moduleFile("base", "locale.conf", "LANG=en_US.UTF-8\n")
 		sb.moduleFile("top", "locale.conf", "LANG=C.UTF-8\n")
@@ -844,7 +846,8 @@ func TestEditWithUnreadableBackupStoreIsReported(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permission checks are bypassed as root")
 	}
-	eachHalf(t, func(t *testing.T, sb *sandbox) {
+	t.Run("system", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
 		sb.hostFile("locale.conf", "LANG=C\n")
 		sb.moduleFile("base", "locale.conf", "LANG=en_US.UTF-8\n")
 		must(t, sb.activate("base"))

@@ -708,6 +708,33 @@ func TestDoctorSudoListsARootOnlyDanglingBackup(t *testing.T) {
 	}
 }
 
+// The home half's store is the user's own. Unreadable, it is a problem
+// every doctor reports and fails on, as 'off' refuses, never one left to
+// sudo.
+func TestDoctorReportsAnUnreadableHomeStore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed as root")
+	}
+	e := newEnv(t)
+	must(t, os.WriteFile(filepath.Join(e.home, ".bashrc"), []byte("orig\n"), 0o644))
+	e.module("shell", "", map[string]string{"home/.bashrc": "managed\n"})
+	must(t, e.run("on", "-y", "shell"))
+	backups := filepath.Join(e.home, ".local", "state", "arcus", "backups")
+	must(t, os.Chmod(backups, 0))
+	t.Cleanup(func() { _ = os.Chmod(backups, 0o700) })
+
+	if err := e.run("off", "-y", "shell"); err == nil {
+		t.Fatal("off turned the module off with its backups unreadable")
+	}
+	for _, args := range [][]string{{"doctor"}, {"doctor", "-sudo"}, {"doctor", "-fix"}} {
+		e.out.Reset()
+		err := e.run(args...)
+		if out := e.out.String(); err == nil || strings.Contains(out, "No problems found") || strings.Contains(out, "doctor -sudo") {
+			t.Errorf("%v = %v:\n%s", args, err, out)
+		}
+	}
+}
+
 // doctor -sudo only reads: on an untouched system it creates no system
 // state directory or lock.
 func TestDoctorSudoCreatesNoSystemState(t *testing.T) {

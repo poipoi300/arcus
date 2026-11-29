@@ -76,7 +76,7 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 }
 
 func (s *Stacker) inspectFinding(path string, err error) string {
-	if s.Copy && os.Geteuid() != 0 && errors.Is(err, iofs.ErrPermission) {
+	if s.unprivSystem() && errors.Is(err, iofs.ErrPermission) {
 		return fmt.Sprintf("%s: cannot inspect without root: %v", path, err)
 	}
 	return fmt.Sprintf("%s: cannot inspect: %v", path, err)
@@ -100,8 +100,8 @@ func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string 
 	// is not the same as a missing backup, and only paths in that store may
 	// go unchecked; the host path is still judged. hiddenLoc: a lower
 	// layer's file, which lives at the backup path recorded above it.
-	hiddenBackup := s.BackupTag(e.Backup) != "" && unreadable(e.Backup)
-	hiddenLoc := st.loc != "" && s.BackupTag(st.loc) != "" && unreadable(st.loc)
+	hiddenBackup := s.unreadableInStore(e.Backup)
+	hiddenLoc := s.unreadableInStore(st.loc)
 	// With the backup hidden, auditStep calls an edited host file finished,
 	// as after an interrupted teardown, and leaves a deployed copy
 	// unclassified, as one whose backup never got created. Root's teardown
@@ -174,9 +174,9 @@ func (s *Stacker) attrDrift(e Entry, loc string) string {
 	return ""
 }
 
-// ErrStoreUnreadable is returned when the backup store exists but this
-// process cannot read it. On the system half the store is root-only; doctor
-// says so once instead of treating the backups as missing.
+// ErrStoreUnreadable is returned when the system half's backup store, which
+// is root-only, exists but this non-root process cannot read it; doctor says
+// so once instead of treating the backups as missing.
 var ErrStoreUnreadable = errors.New("backup store is not readable; sudo is needed to verify it")
 
 // DanglingBackups lists the files in the backup store that no ledger
@@ -259,7 +259,7 @@ func (s *Stacker) DanglingBackups() ([]string, error) {
 		}
 		return nil
 	})
-	if errors.Is(err, iofs.ErrPermission) {
+	if s.unprivSystem() && errors.Is(err, iofs.ErrPermission) {
 		return dangling, fmt.Errorf("%w: %s", ErrStoreUnreadable, s.backupsDir())
 	}
 	if err != nil && !errors.Is(err, iofs.ErrNotExist) {

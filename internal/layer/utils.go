@@ -116,18 +116,6 @@ func exists(path string) bool {
 	return err == nil
 }
 
-// unreadable reports whether path cannot be looked up for lack of
-// permission, as for a file in the system half's root-only store. A missing
-// path is not unreadable: the parent could be searched, and the final
-// component is absent.
-func unreadable(path string) bool {
-	if path == "" {
-		return false
-	}
-	_, err := os.Lstat(path)
-	return errors.Is(err, iofs.ErrPermission)
-}
-
 // isWithin reports whether path is root or lies beneath it.
 func isWithin(path, root string) bool {
 	rel, err := filepath.Rel(root, path)
