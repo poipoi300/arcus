@@ -1463,6 +1463,29 @@ func TestNothingIsDoneThroughASymlinkedStoreDirectory(t *testing.T) {
 			}
 		})
 	})
+	// A backup only root can look up, here the layer's own, doesn't keep
+	// Audit from checking the upper layer's.
+	t.Run("splice audited with the layer's own backup root-only", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory permissions")
+		}
+		sb := newSandbox(t, halves[1])
+		sb.hostFile("foo", "original")
+		sb.moduleFile("a", "foo", "from a")
+		sb.moduleFile("b", "foo", "from b")
+		must(t, sb.activate("a"))
+		must(t, sb.activate("b"))
+		sb.linkStoreDir("backups/a/etc", "foo")
+		orig := filepath.Join(sb.s.StateDir, "backups", "orig")
+		must(t, os.Chmod(orig, 0))
+		t.Cleanup(func() { _ = os.Chmod(orig, 0o700) })
+
+		findings, err := sb.s.Audit("a", sb.stack)
+		must(t, err)
+		if joined := strings.Join(findings, "\n"); !strings.Contains(joined, "is a symlink") {
+			t.Errorf("Audit = %s, want the symlinked store directory", joined)
+		}
+	})
 	t.Run("rename", func(t *testing.T) {
 		eachHalf(t, func(t *testing.T, sb *sandbox) {
 			sb.moduleFile("a", "foo", "from a")

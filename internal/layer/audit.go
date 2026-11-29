@@ -37,8 +37,16 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 		// Below a symlinked parent, the host's, the backup's in the store
 		// or that of the layer above, which splicing works on, the
 		// deployment can't be judged, and teardown refuses; the module's
-		// source can still be checked.
-		if hit, perr := s.linkedParent(e.Host, e.Backup, upperBackup(e.Host, above)); hit.dir != "" {
+		// source can still be checked. A path only root can look up
+		// doesn't stop the check of the others.
+		var hit symlinkHit
+		var perr error
+		for _, path := range []string{e.Host, e.Backup, upperBackup(e.Host, above)} {
+			if hit, perr = s.linkedParent(path); hit.dir != "" || (perr != nil && !s.hiddenInStore(path, perr)) {
+				break
+			}
+		}
+		if hit.dir != "" {
 			symlinkHits = append(symlinkHits, hit)
 		} else if perr != nil && !s.hiddenInStore(hit.host, perr) {
 			entryFindings = append(entryFindings, s.inspectFinding(hit.host, perr))
