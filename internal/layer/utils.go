@@ -441,74 +441,16 @@ func moveDurable(from, to string, journal func(copying bool) error) error {
 // copy path, as if they were on different mounts, afterCopy runs between
 // the copy appearing and the source going, where tests crash,
 // syncCopyDir fsyncs the directory a copy appeared in, where tests fail,
-// syncParent fsyncs the directory that holds one a move goes into, and
-// syncFS runs syncfs(2) when a directory can't be opened for fsync.
+// and syncParent fsyncs the directory that holds one a move goes into.
 var (
 	forceExdev  bool
 	afterCopy   func()
 	syncCopyDir = syncDir
 	syncParent  = syncDir
-	syncFS      = syncfs
-	fstatfs     = syscall.Fstatfs
 )
 
-// stRdonly is ST_RDONLY in statfs(2)'s f_flags.
-const stRdonly = 1
-
-// syncDir fsyncs the parent directory of path. A directory that can be
-// written and searched but not read can't be opened for fsync; then
-// syncfs(2) on path itself flushes that one filesystem, the directory entry
-// included, and reports writeback errors (Linux 5.8+). If path can't be
-// opened either, the error stands rather than claiming durability.
-func syncDir(path string) error {
-	err := atomicfile.SyncDir(filepath.Dir(path))
-	if !errors.Is(err, os.ErrPermission) {
-		return err
-	}
-	f, openErr := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if openErr != nil {
-		return fmt.Errorf("%w; syncfs fallback: %w", err, openErr)
-	}
-	defer f.Close()
-	// A filesystem forced read-only after a failed commit skips writeback,
-	// so syncfs succeeding there proves nothing.
-	var st syscall.Statfs_t
-	if err := fstatfs(int(f.Fd()), &st); err != nil {
-		return fmt.Errorf("statfs via %q: %w", path, err)
-	}
-	if st.Flags&stRdonly != 0 {
-		return fmt.Errorf("the filesystem of %q is read-only; its directory entry may not be durable", path)
-	}
-	if err := syncFileFS(f); err != nil {
-		return fmt.Errorf("syncfs via %q: %w", path, err)
-	}
-	return nil
-}
-
-// syncFileFS runs syncFS on the descriptor of f.
-func syncFileFS(f *os.File) error {
-	raw, err := f.SyscallConn()
-	if err != nil {
-		return err
-	}
-	var syncErr error
-	if err := raw.Control(func(fd uintptr) {
-		syncErr = syncFS(fd)
-	}); err != nil {
-		return err
-	}
-	return syncErr
-}
-
-// syncfs flushes the filesystem containing fd via syncfs(2) and returns any
-// writeback error.
-func syncfs(fd uintptr) error {
-	for {
-		if err := unix.Syncfs(int(fd)); !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
+// syncDir fsyncs the parent directory of path.
+func syncDir(path string) error { return atomicfile.SyncDir(filepath.Dir(path)) }
 
 // errChangedDuringMove is returned when the source of a copying move
 // changed after the copy began, as the user saving a file arcus moves.
