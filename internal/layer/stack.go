@@ -796,11 +796,17 @@ func (s *Stacker) planStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 func (s *Stacker) auditStep(l *Ledger, idx int, above []*Ledger) (step, error) {
 	return s.classify(l, idx, above, func(path string) (bool, error) {
 		ok, err := statExists(path)
-		if err != nil && s.BackupTag(path) != "" && errors.Is(err, iofs.ErrPermission) {
+		if s.hiddenInStore(path, err) {
 			return false, nil
 		}
 		return ok, err
 	})
+}
+
+// hiddenInStore reports whether err, from looking up path, only means that
+// this process can't read the backup store, which Audit makes up for.
+func (s *Stacker) hiddenInStore(path string, err error) bool {
+	return s.BackupTag(path) != "" && errors.Is(err, iofs.ErrPermission)
 }
 
 func (s *Stacker) classify(l *Ledger, idx int, above []*Ledger, statExists func(string) (bool, error)) (step, error) {

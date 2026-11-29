@@ -34,12 +34,13 @@ func (s *Stacker) Audit(module string, activeStack []string) ([]string, error) {
 	deployed := make(map[string]bool, len(l.Entries))
 	for i, e := range l.Entries {
 		deployed[e.Src] = true
-		// Below a symlinked parent the deployment can't be judged, and
-		// teardown refuses; the module's source can still be checked.
-		if dir, perr := s.parentLink(e.Host); dir != "" {
-			symlinkHits = append(symlinkHits, symlinkHit{dir, e.Host})
-		} else if perr != nil {
-			entryFindings = append(entryFindings, s.inspectFinding(e.Host, perr))
+		// Below a symlinked parent, the host's or the backup's in the
+		// store, the deployment can't be judged, and teardown refuses; the
+		// module's source can still be checked.
+		if hit, perr := s.linkedParent(e.Host, e.Backup); hit.dir != "" {
+			symlinkHits = append(symlinkHits, hit)
+		} else if perr != nil && !s.hiddenInStore(hit.host, perr) {
+			entryFindings = append(entryFindings, s.inspectFinding(hit.host, perr))
 		} else {
 			entryFindings = append(entryFindings, s.auditDeployment(l, i, above)...)
 		}
@@ -88,6 +89,12 @@ func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string 
 	if err != nil {
 		return []string{s.inspectFinding(e.Host, err)}
 	}
+	if st.next != nil {
+		// Splicing removes or moves aside the upper layer's backup.
+		if err := s.symlinkProblem(st.loc); err != nil && !s.hiddenInStore(st.loc, err) {
+			return []string{err.Error()}
+		}
+	}
 	// auditStep can't see into a backup store this process can't read:
 	// root-only on the system half, which doctor checks without sudo. That
 	// is not the same as a missing backup, and only paths in that store may
@@ -115,6 +122,11 @@ func (s *Stacker) auditDeployment(l *Ledger, idx int, above []*Ledger) []string 
 		hostEdited = locExists && !hostOwned && st.finished && !e.Copying
 	}
 	var findings []string
+	if !hiddenBackup {
+		if err := s.restoreProblem(e, st); err != nil {
+			findings = append(findings, err.Error())
+		}
+	}
 	switch {
 	case st.duplicate:
 		findings = append(findings, fmt.Sprintf("%s: an interrupted move left %s as a duplicate of the file there (turning the module off removes it)", e.Host, e.Backup))

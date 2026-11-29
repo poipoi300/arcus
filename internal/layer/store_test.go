@@ -1735,3 +1735,62 @@ func TestSidecarFallbackRecreatesASystemDirectoryReadable(t *testing.T) {
 		assertReadable(t, sb)
 	})
 }
+
+// Audit reports every backup teardown refuses to touch, so doctor and a
+// turn-off agree: one below a symlinked store directory, the backup's own
+// or, when splicing, the upper layer's, a directory at the backup path, and
+// one a restore across filesystems can't copy.
+func TestAuditReportsWhatTeardownRefuses(t *testing.T) {
+	agree := func(t *testing.T, sb *sandbox, module string) {
+		t.Helper()
+		if err := sb.deactivate(module, false); err == nil {
+			t.Fatal("teardown didn't refuse")
+		}
+		findings, err := sb.s.Audit(module, sb.stack)
+		must(t, err)
+		if len(findings) == 0 {
+			t.Fatal("teardown refuses, and Audit found nothing")
+		}
+	}
+	original := func(t *testing.T, sb *sandbox) {
+		sb.hostFile("foo", "original")
+		sb.moduleFile("p", "foo", "from p")
+		must(t, sb.activate("p"))
+	}
+	t.Run("symlinked store directory", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			original(t, sb)
+			sb.linkStoreDir("backups/orig/etc", "foo")
+			agree(t, sb, "p")
+		})
+	})
+	t.Run("symlinked store directory of the layer above", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			sb.moduleFile("a", "sub/rc", "from a")
+			sb.moduleFile("b", "sub/rc", "from b")
+			must(t, sb.activate("a"))
+			must(t, sb.activate("b"))
+			// Through the link, a's deployment looks untouched.
+			dir := filepath.Join(sb.s.StateDir, "backups", "a", "etc", "sub")
+			must(t, os.Rename(dir, filepath.Join(sb.root, "elsewhere")))
+			must(t, os.Symlink(filepath.Join(sb.root, "elsewhere"), dir))
+			agree(t, sb, "a")
+		})
+	})
+	t.Run("directory at the backup path", func(t *testing.T) {
+		eachHalf(t, func(t *testing.T, sb *sandbox) {
+			original(t, sb)
+			path := filepath.Join(sb.s.StateDir, "backups", "orig", "etc", "foo")
+			must(t, os.Remove(path))
+			must(t, os.Mkdir(path, 0o700))
+			agree(t, sb, "p")
+		})
+	})
+	t.Run("backup a restore can't copy", func(t *testing.T) {
+		sb := newSandbox(t, halves[1])
+		original(t, sb)
+		setXattr(t, filepath.Join(sb.s.StateDir, "backups", "orig", "etc", "foo"))
+		copyMoves(t, true)
+		agree(t, sb, "p")
+	})
+}
